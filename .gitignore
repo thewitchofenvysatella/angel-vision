@@ -1,0 +1,26 @@
+# Rust build outputs & debug symbols
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.msi
+*.zip
+
+# Local runtime databases, secrets, logs & downloaded speech models
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+logs/
+whisper-models/
+*.key
+*.pem
+.env
+.env.*
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
