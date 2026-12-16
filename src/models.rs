@@ -1699,7 +1699,7 @@ pub struct ChatboxSettings {
     pub stt_mic_enabled: bool,
     #[serde(default)]
     pub stt_speaker_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub stt_auto_send_mic_osc: bool,
     #[serde(default)]
     pub stt_mic_prefix: String,
@@ -1823,7 +1823,7 @@ impl Default for ChatboxSettings {
             osc_chatbox_immediate: true,
             stt_mic_enabled: false,
             stt_speaker_enabled: false,
-            stt_auto_send_mic_osc: true,
+            stt_auto_send_mic_osc: false,
             stt_mic_prefix: String::new(),
             stt_speaker_prefix: String::new(),
             stt_moderation_scan: true,

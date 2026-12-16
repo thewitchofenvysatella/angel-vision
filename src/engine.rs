@@ -5075,7 +5075,9 @@ impl EngineCore {
                         } else {
                             format!("{} {}", self.settings.chatbox.stt_mic_prefix.trim(), clean)
                         };
-                        if self.settings.chatbox.stt_auto_send_mic_osc {
+                        if self.settings.chatbox.stt_mic_enabled
+                            && self.settings.chatbox.stt_auto_send_mic_osc
+                        {
                             self.last_manual_osc_sent_ms = Self::now_ms();
                             if self.settings.chatbox.translate_outbound_enabled {
                                 let _ = bg_tx.send(BgCmd::TranslateAndSendOsc {
@@ -5670,6 +5672,17 @@ impl SentinelEngine {
             let _ = db.set_meta_flag("reset_accidental_streamer_mode_v1", "\"done\"");
         }
 
+        // One-time safety reset so previously persisted mic->chatbox settings do not unexpectedly
+        // transcribe and send the user's microphone audio into VRChat chat when they only want game audio hearing.
+        if db.get_meta_flag("reset_accidental_mic_osc_v1").is_none() {
+            if settings.chatbox.stt_mic_enabled || settings.chatbox.stt_auto_send_mic_osc {
+                settings.chatbox.stt_mic_enabled = false;
+                settings.chatbox.stt_auto_send_mic_osc = false;
+                let _ = db.save_settings(&settings);
+            }
+            let _ = db.set_meta_flag("reset_accidental_mic_osc_v1", "\"done\"");
+        }
+
         // One-time migration to gentle VRChat API limits so we NEVER hammer the user's VRChat account
         if auto_import_legacy && !settings.settings_safe_api_migrated {
             settings.auto_scan_instance_intel = false;
@@ -5733,7 +5746,7 @@ impl SentinelEngine {
         let mut ocr_hub = OcrHub::new();
         if auto_import_legacy {
             let scfg = speech_cfg_from_settings(&settings);
-            if settings.chatbox.stt_mic_enabled {
+            if settings.chatbox.stt_mic_enabled && settings.chatbox.stt_auto_send_mic_osc {
                 speech_hub.start_mic(&scfg);
             }
             if settings.chatbox.stt_speaker_enabled {
@@ -8829,7 +8842,8 @@ impl SentinelEngine {
             ));
         } else {
             core.speech_hub.stop_mic();
-            core.status_message = Some("Stopped Microphone Voice Recognition".to_string());
+            core.speech_mic_hypothesis.clear();
+            core.status_message = Some("Stopped Microphone Dictation".to_string());
         }
     }
 

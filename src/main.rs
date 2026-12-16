@@ -2650,4 +2650,39 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mic_chatbox_dictation_defaults_off_and_resets_accidental_legacy_enable() {
+        let def = models::ChatboxSettings::default();
+        assert!(!def.stt_mic_enabled, "Mic capture must default off");
+        assert!(
+            !def.stt_auto_send_mic_osc,
+            "Auto-sending microphone speech to VRChat OSC chatbox must default off"
+        );
+
+        let dir = std::env::temp_dir().join(format!("av_mic_reset_{}", uuid::Uuid::new_v4()));
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let db_path = dir.join("sentinel_mic_reset.sqlite3");
+
+        // Simulate an existing user database where Mic + Auto-send OSC were previously saved ON
+        {
+            let mut db = db::Database::open(&db_path).unwrap();
+            let mut s = db.get_settings();
+            s.chatbox.stt_mic_enabled = true;
+            s.chatbox.stt_auto_send_mic_osc = true;
+            s.chatbox.stt_speaker_enabled = true;
+            db.save_settings(&s).unwrap();
+        }
+
+        // Opening SentinelEngine applies the one-time safety reset (while keeping speaker hearing enabled!)
+        let engine = engine::SentinelEngine::open_isolated(db_path, log_dir).unwrap();
+        let snap = engine.get_snapshot();
+        assert!(!snap.settings.chatbox.stt_mic_enabled);
+        assert!(!snap.settings.chatbox.stt_auto_send_mic_osc);
+        assert!(!snap.speech_mic_active);
+        assert!(snap.settings.chatbox.stt_speaker_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

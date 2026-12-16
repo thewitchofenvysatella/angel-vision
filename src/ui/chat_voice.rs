@@ -259,7 +259,7 @@ pub fn render(
                     9.0,
                 );
                 ui.label(
-                    RichText::new("English Audio Hearing (WASAPI Loopback)")
+                    RichText::new("In-Game Audio Hearing (Other Players Only — WASAPI Loopback)")
                         .size(13.5)
                         .strong()
                         .color(TEXT_MAIN),
@@ -307,9 +307,9 @@ pub fn render(
             } else {
                 ui.label(
                     RichText::new(if snap.speech_speaker_active {
-                        "Listening to VRChat/system audio in English (16kHz WASAPI -> Windows Speech + Keyword Filter)..."
+                        "Listening ONLY to other people / game playback audio (never captures your mic or types to chat)..."
                     } else {
-                        "Click Start Listening to transcribe spoken English audio & trigger Keyword Alerts."
+                        "Click Start Listening to transcribe people talking in VRChat & trigger Keyword Alerts (does NOT use your mic)."
                     })
                     .size(11.0)
                     .color(TEXT_DIM),
@@ -366,7 +366,7 @@ pub fn render(
                     9.0,
                 );
                 ui.label(
-                    RichText::new("Microphone -> OSC Chatbox Recognition")
+                    RichText::new("Optional: My Mic Dictation -> Chatbox (Off by Default)")
                         .size(13.5)
                         .strong()
                         .color(TEXT_MAIN),
@@ -400,9 +400,13 @@ pub fn render(
             } else {
                 ui.label(
                     RichText::new(if snap.speech_mic_active {
-                        "Listening to your microphone (en-US) -> /chatbox/input..."
+                        if snap.settings.chatbox.stt_auto_send_mic_osc {
+                            "Mic active & sending to VRChat /chatbox/input..."
+                        } else {
+                            "Mic preview only (check 'Send my mic to VRChat Chatbox' below to type to chat)."
+                        }
                     } else {
-                        "Click Start Mic to dictate directly into your VRChat chatbox."
+                        "Off by default — your microphone is NOT captured or sent to chat. Leave off if you only want to hear people in-game."
                     })
                     .size(11.0)
                     .color(TEXT_DIM),
@@ -413,7 +417,8 @@ pub fn render(
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
                 changed |= ui
-                    .checkbox(&mut s.chatbox.stt_auto_send_mic_osc, "Auto-send OSC")
+                    .checkbox(&mut s.chatbox.stt_auto_send_mic_osc, "Send my mic to VRChat Chatbox")
+                    .on_hover_text("Off by default. Check only if you want spoken microphone text typed into VRChat chatbox via OSC.")
                     .changed();
                 changed |= ui
                     .checkbox(&mut s.chatbox.osc_chatbox_send_sfx, "Chat SFX")
