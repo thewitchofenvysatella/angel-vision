@@ -786,9 +786,16 @@ pub fn match_watchlist_for_player(
                 }
                 "group" => player.groups.iter().any(|g| does_group_match_target(g, target)),
                 "avatar" => {
+                    let dlow = w.display_name.trim().to_ascii_lowercase();
+                    let name_matches = |pat: &str| -> bool {
+                        !av_name_low.is_empty()
+                            && !pat.is_empty()
+                            && (av_name_low == pat || (pat.len() >= 3 && av_name_low.contains(pat)))
+                    };
                     (!av_id_low.is_empty() && av_id_low == tlow)
-                        || (!av_name_low.is_empty() && av_name_low.contains(&tlow))
-                        || (!av_author_low.is_empty() && av_author_low.contains(&tlow))
+                        || name_matches(&tlow)
+                        || name_matches(&dlow)
+                        || (!av_author_low.is_empty() && tlow.len() >= 3 && av_author_low.contains(&tlow))
                 }
                 "world" => world_id
                     .map(|wid| wid.eq_ignore_ascii_case(target))

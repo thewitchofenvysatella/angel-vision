@@ -770,7 +770,36 @@ impl EngineCore {
             &p.watchlist_matches,
         );
         Self::populate_player_shield_state(p, &self.player_moderations, &self.local_vrcset_moderations);
+        let av_notes = if p.current_avatar_name.is_some() || p.current_avatar_id.is_some() {
+            self.db.notes_for_entity(
+                NoteEntityType::Avatar,
+                p.current_avatar_id.as_deref(),
+                p.current_avatar_name.as_deref(),
+            )
+        } else {
+            Vec::new()
+        };
+        p.recent_avatar_notice = av_notes
+            .iter()
+            .find(|n| !n.content.trim().is_empty())
+            .map(|n| n.content.trim().to_string());
         let mut flags = evaluate_factual_flags(p, all_players, &self.settings);
+        if !p.is_local_player && !p.is_staff && !p.trusted_ignored {
+            for n in av_notes.iter().filter(|n| n.severity >= Severity::Warning) {
+                let preview: String = n.content.trim().chars().take(72).collect();
+                flags.push(FlagReason {
+                    code: "avatar_note_flag".to_string(),
+                    label: format!(
+                        "Avatar Note [{}]: {} — {}",
+                        n.severity.label(),
+                        p.current_avatar_name.as_deref().unwrap_or(&n.entity_name),
+                        preview
+                    ),
+                    severity: n.severity,
+                    source_basis: "Avatar Note".to_string(),
+                });
+            }
+        }
         flags.retain(|f| f.code != "bot_raid");
         p.flag_reasons = flags;
     }
@@ -1216,8 +1245,38 @@ impl EngineCore {
             .unwrap_or(&updated.display_name);
         updated.account_ai_report = self.db.get_ai_intel_report("account_bg_check", acct_key);
 
+        let av_notes = if updated.current_avatar_name.is_some() || updated.current_avatar_id.is_some() {
+            self.db.notes_for_entity(
+                NoteEntityType::Avatar,
+                updated.current_avatar_id.as_deref(),
+                updated.current_avatar_name.as_deref(),
+            )
+        } else {
+            Vec::new()
+        };
+        updated.recent_avatar_notice = av_notes
+            .iter()
+            .find(|n| !n.content.trim().is_empty())
+            .map(|n| n.content.trim().to_string());
+
         let recent_left_vec: Vec<LivePlayer> = self.recent_left.iter().cloned().collect();
         updated.flag_reasons = evaluate_factual_flags(&updated, &all_players_vec, &self.settings);
+        if !updated.is_local_player && !updated.is_staff && !updated.trusted_ignored {
+            for n in av_notes.iter().filter(|n| n.severity >= Severity::Warning) {
+                let preview: String = n.content.trim().chars().take(72).collect();
+                updated.flag_reasons.push(FlagReason {
+                    code: "avatar_note_flag".to_string(),
+                    label: format!(
+                        "Avatar Note [{}]: {} — {}",
+                        n.severity.label(),
+                        updated.current_avatar_name.as_deref().unwrap_or(&n.entity_name),
+                        preview
+                    ),
+                    severity: n.severity,
+                    source_basis: "Avatar Note".to_string(),
+                });
+            }
+        }
         let raid_ctx = build_raid_lobby_context_ex(
             &all_players_vec,
             &self.active_raid_wave_keys,
@@ -1580,9 +1639,19 @@ impl EngineCore {
 
         for k in keys {
             if let Some(p) = self.players.get_mut(&k) {
+                let preserved_av_note_flags: Vec<FlagReason> = if !p.is_local_player && !p.is_staff && !p.trusted_ignored {
+                    p.flag_reasons
+                        .iter()
+                        .filter(|f| f.code == "avatar_note_flag")
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut rebuilt = evaluate_factual_flags(p, &all_players_vec, &self.settings);
                 p.flag_reasons.clear();
                 p.flag_reasons.append(&mut rebuilt);
+                p.flag_reasons.extend(preserved_av_note_flags);
                 apply_bot_raid_flags(p, &ctx, &self.settings);
 
                 if !is_catchup && self.settings.auto_bot_raid_detection && p.bot_lead_score >= 60 {
@@ -3299,28 +3368,41 @@ impl EngineCore {
                         }
                     }
 
-                    // Even before attribution, alert immediately if an unattributed `avtr_...` ID matches an Avatar Watchlist target
+                    // Even before attribution, alert immediately if an unattributed `avtr_...` ID or avatar name matches an Avatar Watchlist target
                     if matched_keys.is_empty() && !is_catchup {
-                        if let Some(ref aid) = av_id {
-                            let aid_low = aid.to_ascii_lowercase();
+                        let aid_low = av_id.as_deref().unwrap_or("").to_ascii_lowercase();
+                        let valid_av_name = !av_norm.is_empty() && av_norm != "unknown avatar";
+                        if !aid_low.is_empty() || valid_av_name {
                             let wl_all = self.db.list_watchlist();
                             let raw_hits: Vec<WatchlistEntry> = wl_all
                                 .into_iter()
                                 .filter(|w| {
-                                    w.entity_type == "avatar"
-                                        && !w.silent
-                                        && w.alert_on_join
-                                        && w.target_value.trim().eq_ignore_ascii_case(&aid_low)
+                                    if w.entity_type != "avatar" || w.silent || !w.alert_on_join {
+                                        return false;
+                                    }
+                                    let t = w.target_value.trim().to_ascii_lowercase();
+                                    let d = w.display_name.trim().to_ascii_lowercase();
+                                    let id_hit = !aid_low.is_empty() && !t.is_empty() && t == aid_low;
+                                    let name_hit = valid_av_name
+                                        && ((!t.is_empty() && (av_norm == t || (t.len() >= 3 && av_norm.contains(&t))))
+                                            || (!d.is_empty() && (av_norm == d || (d.len() >= 3 && av_norm.contains(&d)))));
+                                    id_hit || name_hit
                                 })
                                 .collect();
+                            let th_key = if !aid_low.is_empty() { aid_low.clone() } else { av_norm.clone() };
                             if !raw_hits.is_empty()
-                                && !self.dispatcher.should_throttle(&format!("avwl_raw:{}", aid_low), 120)
+                                && !self.dispatcher.should_throttle(&format!("avwl_raw:{}", th_key), 120)
                             {
                                 let best_sev = raw_hits.iter().map(|w| w.severity).max().unwrap_or(Severity::High);
                                 let best_prio = raw_hits.iter().map(|w| w.priority).min().unwrap_or(2);
                                 let snd = raw_hits.iter().any(|w| w.sound_enabled);
                                 let tts = raw_hits.iter().any(|w| w.tts_enabled);
-                                let lbl = raw_hits[0].display_name.clone();
+                                let lbl = if raw_hits[0].display_name.trim().is_empty() {
+                                    av_name.clone()
+                                } else {
+                                    raw_hits[0].display_name.clone()
+                                };
+                                let ev_label = av_id.clone().unwrap_or_else(|| av_name.clone());
                                 self.emit_alert(
                                     AlertRecord {
                                         id: Uuid::new_v4().to_string(),
@@ -3330,14 +3412,18 @@ impl EngineCore {
                                         priority: best_prio,
                                         priority_score: compute_priority_score(best_prio, best_sev, 5),
                                         title: format!("Watchlisted Avatar Loading: {}", lbl),
-                                        message: format!("Avatar ID {} detected loading in current lobby", aid),
+                                        message: format!(
+                                            "Avatar \"{}\" ({}) detected loading in current lobby",
+                                            av_name,
+                                            av_id.as_deref().unwrap_or("by name")
+                                        ),
                                         user_id: None,
                                         display_name: None,
                                         world_name: self.instance.world_name.clone(),
                                         location: self.instance.location.clone(),
                                         note_preview: raw_hits.iter().find(|w| !w.notes.trim().is_empty()).map(|w| w.notes.clone()),
                                         tags: vec!["AvatarWatch".to_string()],
-                                        evidence: vec![aid.clone()],
+                                        evidence: vec![ev_label],
                                         acknowledged: false,
                                     },
                                     false,
@@ -3538,7 +3624,7 @@ impl EngineCore {
                     // Check attached notes on this avatar
                     let av_notes = self.db.notes_for_entity(
                         NoteEntityType::Avatar,
-                        ev.avatar_id.as_deref(),
+                        av_id.as_deref(),
                         Some(&av_name),
                     );
                     if !is_catchup && !av_notes.is_empty() {
@@ -3548,8 +3634,47 @@ impl EngineCore {
                                 .find(|(_, p)| p.display_name.eq_ignore_ascii_case(dn))
                                 .map(|(k, _)| k.clone())
                         }) {
+                            let p_clone = self.players.get(&k).cloned();
                             if let Some(p) = self.players.get_mut(&k) {
-                                p.recent_avatar_notice = Some(av_notes[0].content.clone());
+                                p.recent_avatar_notice = av_notes
+                                    .iter()
+                                    .find(|n| !n.content.trim().is_empty())
+                                    .map(|n| n.content.trim().to_string());
+                            }
+                            if let Some(p) = p_clone {
+                                if !p.is_local_player && !p.trusted_ignored && !p.is_staff {
+                                    if let Some(warn_note) = av_notes.iter().find(|n| n.show_on_join && n.severity >= Severity::Warning) {
+                                        let already_wl = p.watchlist_matches.iter().any(|w| w.entity_type == "avatar");
+                                        if !already_wl
+                                            && !self.dispatcher.should_throttle(&format!("avnote:{}:{}", k, av_norm), 120)
+                                        {
+                                            let best_prio = if warn_note.severity >= Severity::Critical { 1 } else { 2 };
+                                            self.emit_alert(
+                                                AlertRecord {
+                                                    id: Uuid::new_v4().to_string(),
+                                                    timestamp: ev.timestamp,
+                                                    category: "watchlist".to_string(),
+                                                    severity: warn_note.severity,
+                                                    priority: best_prio,
+                                                    priority_score: compute_priority_score(best_prio, warn_note.severity, 5),
+                                                    title: format!("Noted Avatar [{}]: {}", warn_note.severity.label(), av_name),
+                                                    message: format!("Worn by {} — {}", p.display_name, warn_note.content.trim()),
+                                                    user_id: p.user_id.clone(),
+                                                    display_name: Some(p.display_name.clone()),
+                                                    world_name: self.instance.world_name.clone(),
+                                                    location: self.instance.location.clone(),
+                                                    note_preview: Some(warn_note.content.trim().to_string()),
+                                                    tags: vec![warn_note.category_tag.clone(), "AvatarNote".to_string()],
+                                                    evidence: vec![av_name.clone()],
+                                                    acknowledged: false,
+                                                },
+                                                false,
+                                                Some(warn_note.severity >= Severity::High),
+                                                Some(warn_note.severity >= Severity::Critical),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -8170,6 +8295,8 @@ impl SentinelEngine {
         let name = entry.display_name.clone();
         if core.db.upsert_watchlist(entry).is_ok() {
             core.refresh_all_live_notes();
+            core.recompute_bot_raid_scores(None, true);
+            core.db_cache_dirty = true;
             core.status_message = Some(format!("Saved watchlist entry for {}", name));
         }
     }

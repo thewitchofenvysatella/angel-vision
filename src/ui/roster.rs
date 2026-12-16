@@ -2,8 +2,8 @@ use crate::detection::{matches_confusable_search, recommend_moderation_target};
 use crate::engine::{SentinelEngine, Snapshot};
 use crate::models::{NoteEntityType, Severity, WatchlistEntry};
 use crate::theme::{
-    self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT, SEV_CRITICAL, SEV_HIGH,
-    SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN, TEXT_MUTED,
+    self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GOLD, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT, SEV_CRITICAL,
+    SEV_HIGH, SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN, TEXT_MUTED,
 };
 use crate::ui::helpers::{
     fmt_duration, fmt_rel_ago, fmt_ts_short, mask_str, quick_watchlist_upsert,
@@ -799,7 +799,7 @@ fn render_roster_tab(
                         );
                         if theme::pill_toggle_button(
                             ui,
-                            if av_watched { "👁 Watching Avi" } else { "+ Watch Avi" },
+                            if av_watched { "Watching Avi" } else { "+ Watch Avi" },
                             av_watched,
                             ACCENT_PURPLE,
                         )
@@ -812,6 +812,51 @@ fn render_roster_tab(
                                 p.current_avatar_id.as_deref(),
                                 av,
                                 p.current_avatar_author.as_deref(),
+                            );
+                        }
+                        let av_flagged_p1 = crate::ui::avatars::is_avatar_flagged_p1(
+                            snap,
+                            p.current_avatar_id.as_deref(),
+                            av,
+                        );
+                        if theme::pill_toggle_button(
+                            ui,
+                            if av_flagged_p1 { "Flagged Avi" } else { "Flag Avi" },
+                            av_flagged_p1,
+                            SEV_CRITICAL,
+                        )
+                        .on_hover_text("Flag/unflag this avatar as inappropriate / crasher (P1 Critical)")
+                        .clicked()
+                        {
+                            if av_flagged_p1 {
+                                if let Some(w) = crate::ui::avatars::matching_avatar_watchlist(
+                                    snap,
+                                    p.current_avatar_id.as_deref(),
+                                    av,
+                                ) {
+                                    engine.delete_watchlist(&w.id);
+                                }
+                            } else {
+                                crate::ui::avatars::upsert_avatar_watchlist(
+                                    engine,
+                                    snap,
+                                    p.current_avatar_id.as_deref(),
+                                    av,
+                                    p.current_avatar_author.as_deref(),
+                                    "Crasher",
+                                    Severity::Critical,
+                                    1,
+                                    "",
+                                    true,
+                                    true,
+                                );
+                            }
+                        }
+                        if let Some(ref av_note) = p.recent_avatar_notice {
+                            theme::badge_pill(
+                                ui,
+                                &format!("Avi Note: {}", theme::truncate_ellipsis(av_note, 36)),
+                                ACCENT_GOLD,
                             );
                         }
                     }

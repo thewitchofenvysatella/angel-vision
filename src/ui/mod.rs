@@ -1,4 +1,5 @@
 pub mod analytics_media;
+pub mod avatars;
 pub mod chat_voice;
 pub mod groups;
 pub mod helpers;
@@ -18,6 +19,7 @@ use crate::theme::{
     TEXT_MUTED,
 };
 use crate::ui::analytics_media::AnalyticsMediaState;
+use crate::ui::avatars::AvatarsViewState;
 use crate::ui::chat_voice::ChatVoiceViewState;
 use crate::ui::groups::GroupsViewState;
 use crate::ui::helpers::{mask_str, render_player_modal, PlayerModalTarget, TextureCache};
@@ -35,6 +37,7 @@ use egui::{Color32, RichText, Stroke, Ui};
 pub enum NavPage {
     // MONITORING
     LiveRoster,
+    Avatars,
     Watchlist,
     VoiceChatbox,
     ModerationChat,
@@ -52,6 +55,7 @@ impl NavPage {
     pub fn title(&self) -> &'static str {
         match self {
             Self::LiveRoster => "Live Roster",
+            Self::Avatars => "Avatars & Flags",
             Self::Watchlist => "Watchlist & Alerts",
             Self::VoiceChatbox => "Chat OCR, Audio & Chatpad",
             Self::ModerationChat => "Moderation & Rules",
@@ -71,6 +75,7 @@ pub struct SentinelApp {
     modal: Option<PlayerModalTarget>,
     textures: TextureCache,
     roster_state: RosterViewState,
+    avatars_state: AvatarsViewState,
     watchlist_state: WatchlistViewState,
     groups_state: GroupsViewState,
     notes_state: NotesConnectionsViewState,
@@ -101,6 +106,7 @@ impl SentinelApp {
             modal: None,
             textures: TextureCache::default(),
             roster_state: RosterViewState::default(),
+            avatars_state: AvatarsViewState::default(),
             watchlist_state: WatchlistViewState::default(),
             groups_state: GroupsViewState::default(),
             notes_state: NotesConnectionsViewState::default(),
@@ -235,6 +241,21 @@ impl SentinelApp {
                             if flagged_n > 0 { SEV_CRITICAL } else { ACCENT_CYAN },
                         )),
                     );
+                    let live_avi_risks = crate::ui::avatars::count_live_flagged_or_heavy(&snap);
+                    let total_watched_avis = snap
+                        .watchlist
+                        .iter()
+                        .filter(|w| w.entity_type == "avatar")
+                        .count();
+                    let avi_badge = if live_avi_risks > 0 {
+                        Some((format!("{}!", live_avi_risks), SEV_CRITICAL))
+                    } else if total_watched_avis > 0 {
+                        Some((total_watched_avis.to_string(), ACCENT_PURPLE))
+                    } else {
+                        let worn_cnt = snap.players.iter().filter(|p| p.current_avatar_name.is_some()).count();
+                        (worn_cnt > 0).then(|| (worn_cnt.to_string(), ACCENT_CYAN))
+                    };
+                    self.nav_button(ui, NavPage::Avatars, "Avatars & Flags", avi_badge);
                     self.nav_button(
                         ui,
                         NavPage::Watchlist,
@@ -976,6 +997,13 @@ impl eframe::App for SentinelApp {
                     NavPage::LiveRoster => roster::render(
                         ui,
                         &mut self.roster_state,
+                        &snap,
+                        &self.engine,
+                        &mut self.modal,
+                    ),
+                    NavPage::Avatars => avatars::render(
+                        ui,
+                        &mut self.avatars_state,
                         &snap,
                         &self.engine,
                         &mut self.modal,

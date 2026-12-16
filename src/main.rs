@@ -2465,4 +2465,189 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn avatar_flagging_notes_and_live_instance_detection_work_by_name() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("av_flags_tab_{}", uuid::Uuid::new_v4()));
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let db_path = dir.join("sentinel_avatar_tab.sqlite3");
+        let log_file = log_dir.join("output_log_2026-12-15_19-00-00.txt");
+
+        let init_log = concat!(
+            "2026.12.15 19:00:00 Log        -  [Behaviour] Joining wrld_33333333-3333-3333-3333-333333333333:22222\n",
+            "2026.12.15 19:00:01 Log        -  [Behaviour] Entering Room: Avatar Inspection Hall\n",
+        );
+        std::fs::write(&log_file, init_log).unwrap();
+
+        let engine = engine::SentinelEngine::open_isolated(db_path, log_dir).unwrap();
+        engine.tick_poll(false);
+
+        // 1. Flag an avatar by NAME only (no avtr_... ID) using the Avatars tab helper
+        let snap0 = engine.get_snapshot();
+        ui::avatars::upsert_avatar_watchlist(
+            &engine,
+            &snap0,
+            None,
+            "BadGreenCrasher",
+            Some("ShadyMaker"),
+            "Crasher",
+            models::Severity::Critical,
+            1,
+            "Green shader crasher kicks Quest",
+            true,
+            true,
+        );
+        // Save a standalone persistent note (NoteEntityType::Avatar) on another avatar by name
+        engine.save_note(
+            None,
+            models::NoteEntityType::Avatar,
+            "yellowheavyavi",
+            "YellowHeavyAvi",
+            "Audio Earrape",
+            models::Severity::High,
+            "Screaming earrape audio",
+            true,
+            true,
+        );
+
+        let snap_pre = engine.get_snapshot();
+        assert!(ui::avatars::is_avatar_flagged_p1(
+            &snap_pre,
+            None,
+            "BadGreenCrasher"
+        ));
+        let saved_av_notes = engine.list_notes("", Some(models::NoteEntityType::Avatar));
+        assert_eq!(saved_av_notes.len(), 1);
+        assert_eq!(saved_av_notes[0].entity_name, "YellowHeavyAvi");
+
+        // 2. Append live VRChat join + avatar switch events without catchup
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+        writeln!(f, "2026.12.15 19:00:04 Log        -  [Behaviour] OnPlayerJoined BadWearer (usr_11111111-1111-1111-1111-111111111111)").unwrap();
+        writeln!(f, "2026.12.15 19:00:05 Log        -  [Behaviour] Switching BadWearer to avatar BadGreenCrasher").unwrap();
+        writeln!(f, "2026.12.15 19:00:06 Log        -  [Behaviour] OnPlayerJoined NoteWearer (usr_22222222-2222-2222-2222-222222222222)").unwrap();
+        writeln!(f, "2026.12.15 19:00:07 Log        -  [Behaviour] Switching NoteWearer to avatar YellowHeavyAvi").unwrap();
+        f.flush().unwrap();
+        engine.tick_poll(false);
+
+        let snap1 = engine.get_snapshot();
+        assert_eq!(snap1.players.len(), 2);
+
+        let bad_wearer = snap1
+            .players
+            .iter()
+            .find(|p| p.display_name == "BadWearer")
+            .expect("BadWearer in live instance");
+        assert_eq!(
+            bad_wearer.current_avatar_name.as_deref(),
+            Some("BadGreenCrasher")
+        );
+        assert!(
+            bad_wearer
+                .watchlist_matches
+                .iter()
+                .any(|w| w.entity_type == "avatar" && w.display_name == "BadGreenCrasher"),
+            "Name-only flagged avatar should match live wearer"
+        );
+        assert!(
+            snap1
+                .alerts
+                .iter()
+                .any(|a| a.title.contains("Watchlisted Avatar: BadGreenCrasher")),
+            "Wearing a name-flagged avatar should trigger an alert"
+        );
+
+        let note_wearer = snap1
+            .players
+            .iter()
+            .find(|p| p.display_name == "NoteWearer")
+            .expect("NoteWearer in live instance");
+        assert_eq!(
+            note_wearer.recent_avatar_notice.as_deref(),
+            Some("Screaming earrape audio")
+        );
+        assert!(
+            note_wearer
+                .flag_reasons
+                .iter()
+                .any(|fl| fl.code == "avatar_note_flag"),
+            "High-severity avatar note should produce avatar_note_flag on wearer"
+        );
+        assert!(
+            snap1
+                .alerts
+                .iter()
+                .any(|a| a.title.contains("Noted Avatar") && a.title.contains("YellowHeavyAvi")),
+            "High-severity show_on_join avatar note should trigger alert on swap"
+        );
+        assert!(ui::avatars::count_live_flagged_or_heavy(&snap1) >= 2);
+
+        // 3. Verify ID-target entries also fall back cleanly to display_name matching,
+        // while 2-char names require exact match (no substring false positive).
+        let mut p = bad_wearer.clone();
+        p.current_avatar_id = None;
+        p.current_avatar_name = Some("Green Crasher v2".to_string());
+        p.current_avatar_author = None;
+        let wl = vec![
+            models::WatchlistEntry {
+                id: "w_id_with_name".to_string(),
+                entity_type: "avatar".to_string(),
+                target_value: "avtr_deadbeef-0000-0000-0000-000000000000".to_string(),
+                display_name: "Green Crasher".to_string(),
+                severity: models::Severity::Critical,
+                priority: 1,
+                tags: vec!["Crasher".to_string()],
+                notes: "Known crasher".to_string(),
+                alert_on_join: true,
+                alert_on_online: false,
+                alert_on_offline: false,
+                sound_enabled: true,
+                tts_enabled: true,
+                silent: false,
+                auto_shield: Default::default(),
+                last_known_state: "unknown".to_string(),
+                last_known_location: None,
+                last_status_change: None,
+                created_at: 0,
+                updated_at: 0,
+            },
+            models::WatchlistEntry {
+                id: "w_short_exact".to_string(),
+                entity_type: "avatar".to_string(),
+                target_value: "XD".to_string(),
+                display_name: "XD".to_string(),
+                severity: models::Severity::High,
+                priority: 2,
+                tags: vec!["AvatarWatch".to_string()],
+                notes: String::new(),
+                alert_on_join: true,
+                alert_on_online: false,
+                alert_on_offline: false,
+                sound_enabled: false,
+                tts_enabled: false,
+                silent: false,
+                auto_shield: Default::default(),
+                last_known_state: "unknown".to_string(),
+                last_known_location: None,
+                last_status_change: None,
+                created_at: 0,
+                updated_at: 0,
+            },
+        ];
+        let hits = detection::match_watchlist_for_player(&p, &wl, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "w_id_with_name");
+
+        p.current_avatar_name = Some("Extended".to_string());
+        assert!(detection::match_watchlist_for_player(&p, &wl, None).is_empty());
+
+        p.current_avatar_name = Some("XD".to_string());
+        let short_hits = detection::match_watchlist_for_player(&p, &wl, None);
+        assert_eq!(short_hits.len(), 1);
+        assert_eq!(short_hits[0].id, "w_short_exact");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
