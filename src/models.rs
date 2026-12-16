@@ -461,8 +461,59 @@ pub struct WatchlistEntry {
     pub updated_at: i64,
 }
 
-fn default_unknown() -> String {
+pub fn default_unknown() -> String {
     "unknown".to_string()
+}
+
+impl WatchlistEntry {
+    pub fn is_ban_evader_branched(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("BanEvaderBranch"))
+    }
+
+    pub fn set_ban_evader_branch(&mut self, enable: bool) {
+        self.tags
+            .retain(|t| !t.eq_ignore_ascii_case("BanEvaderBranch"));
+        if enable {
+            self.tags.push("BanEvaderBranch".to_string());
+        }
+    }
+
+    pub fn branch_aliases(&self) -> Vec<String> {
+        self.tags
+            .iter()
+            .filter_map(|t| t.strip_prefix("alias:").or_else(|| t.strip_prefix("ALIAS:")))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn set_branch_aliases(&mut self, aliases: Vec<String>) {
+        self.tags
+            .retain(|t| !(t.starts_with("alias:") || t.starts_with("ALIAS:")));
+        for a in aliases {
+            let c = a.trim();
+            if !c.is_empty() {
+                let tag = format!("alias:{}", c);
+                if !self.tags.iter().any(|x| x.eq_ignore_ascii_case(&tag)) {
+                    self.tags.push(tag);
+                }
+            }
+        }
+    }
+
+    pub fn visible_tags(&self) -> Vec<&str> {
+        self.tags
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|t| {
+                !(t.starts_with("alias:")
+                    || t.starts_with("ALIAS:")
+                    || t.eq_ignore_ascii_case("BanEvaderBranch"))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2207,6 +2258,9 @@ pub struct AppSettings {
     pub rule_hotkey_sfx_on_chat_rules: bool,
     #[serde(default = "default_true")]
     pub rule_hotkey_sfx_on_join_rules: bool,
+    // Voice / Audio Violation -> Instant VRChat Screenshot -> AI Nametag Narrowing
+    #[serde(default = "default_true")]
+    pub voice_break_ai_screenshot_enabled: bool,
 }
 
 fn default_web_port() -> u16 {
@@ -2422,6 +2476,7 @@ impl Default for AppSettings {
             rule_hotkey_sfx_cooldown_secs: 10,
             rule_hotkey_sfx_on_chat_rules: true,
             rule_hotkey_sfx_on_join_rules: true,
+            voice_break_ai_screenshot_enabled: true,
         }
     }
 }
@@ -2930,4 +2985,166 @@ pub fn decode_behavior_code(code: &str) -> Result<UserBehaviorReportCode, String
     let raw = b64url_decode(payload)?;
     serde_json::from_slice::<UserBehaviorReportCode>(&raw)
         .map_err(|e| format!("Failed to parse behavior payload: {}", e))
+}
+
+pub const MODERATION_REASON_CODES: &[(&str, &str)] = &[
+    ("01", "General harassing of guests"),
+    ("02", "Non PG-13 acts in public world"),
+    ("03", "Offensive avatars"),
+    ("04", "LGBT+ Hate/Discrimination"),
+    ("05", "Racism"),
+    ("06", "Threatening or engaging in Doxing activities"),
+    ("07", "Impersonating a staff member"),
+    ("08", "Threatening crashing events"),
+    ("09", "Engaging in a crashing activity/being part of it"),
+    ("10", "Threatening staff"),
+    ("11", "Refusal to remove oversized avatar"),
+    ("12", "Identifiable Zoophile"),
+    ("13", "Underage player"),
+    ("14", "Identifiable grooming activity"),
+    ("15", "Avatar/Mic Abuse (Audio, Particle, and/or Shader abuse)"),
+    ("16", "Abuse of ticketing system"),
+    ("17", "Death threats"),
+    ("18", "BOS guest in world"),
+    ("19", "Using an alt account whilst on BOS"),
+    ("20", "Unwanted advances towards guest"),
+    ("21", "Client bypassed the EAC system (Client use)"),
+    ("22", "Anti Furry Hate"),
+    ("23", "World Raid"),
+    ("24", "Avatar ripping"),
+    ("25", "Overly intoxicated/High"),
+    ("26", "Sexism"),
+    ("27", "Disrespect surrounding suicide"),
+    ("28", "Bad user bio, username, and/or representing/affiliated groups"),
+    ("29", "Bad or Inappropriate illustrations (Includes VRChat)"),
+    ("30", "Staff abusing their position"),
+    ("31", "Black listed in lobby"),
+    ("32", "User spamming portal in world"),
+    ("33", "User taking over event issue"),
+    ("34", "Other community conflict issue"),
+    ("35", "User causing a disturbance or being overly annoying"),
+    ("36", "User in a blacklisted avatar and refusing to remove it"),
+    ("37", "Reports made but user blocked / unreachable"),
+    ("38", "Sovereign user (persistent arguing / scene causing)"),
+    ("39", "Crasher avatar"),
+    ("40", "Poaching / Advertising group or product"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldModReport {
+    pub id: String,
+    pub timestamp: i64,
+    pub day_key: String, // YYYY-MM-DD
+    pub instance_location: Option<String>,
+    pub world_name: Option<String>,
+    pub target_display_name: String,
+    pub target_user_id: Option<String>,
+    pub profile_url: String,
+    pub codes: Vec<String>, // ["05", "15"]
+    pub video_clip_link: String,
+    pub comments: String,
+    pub tags: Vec<String>,
+}
+
+impl FieldModReport {
+    pub fn format_codes_only(&self) -> String {
+        self.codes
+            .iter()
+            .map(|c| {
+                MODERATION_REASON_CODES
+                    .iter()
+                    .find(|(num, _)| *num == c.as_str())
+                    .map(|(num, desc)| format!("{} | {}", num, desc))
+                    .unwrap_or_else(|| c.clone())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn format_structured_report(&self) -> String {
+        let link = if self.profile_url.trim().is_empty() {
+            self.target_user_id
+                .as_deref()
+                .filter(|s| s.starts_with("usr_"))
+                .map(|u| format!("https://vrchat.com/home/user/{}", u))
+                .unwrap_or_else(|| "(No usr_ ID resolved)".to_string())
+        } else {
+            self.profile_url.trim().to_string()
+        };
+        let codes_str = self.format_codes_only();
+        let mut out = format!(
+            "User name vrc: {}  {}\nCode: {}\n\nVideo Clip Link: {}\n\nComments: {}",
+            self.target_display_name,
+            link,
+            codes_str,
+            self.video_clip_link.trim(),
+            self.comments.trim()
+        );
+        if !self.tags.is_empty() {
+            out.push_str(&format!("\nTags: {}", self.tags.join(", ")));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerTraceIncident {
+    pub id: String,
+    pub timestamp: i64,
+    pub matched_keywords: Vec<String>,
+    pub snippet: String,
+    pub screenshot_path: Option<String>,
+    pub identified_names: Vec<String>,
+    pub talking_cue_names: Vec<String>,
+    pub ai_summary: String,
+    pub provider: String,
+    pub error: Option<String>,
+    pub world_name: Option<String>,
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerSuspectTally {
+    pub user_key: String,
+    pub user_id: Option<String>,
+    pub display_name: String,
+    pub hit_count: u32,
+    pub talking_badge_hits: u32,
+    pub last_seen_ms: i64,
+    pub matched_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserCommonAvatar {
+    pub avatar_name: String,
+    pub author_name: Option<String>,
+    pub avatar_id: Option<String>,
+    pub wear_count: i64,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserLastSeenDetail {
+    pub world_name: Option<String>,
+    pub location: Option<String>,
+    pub last_seen_ms: i64,
+    pub first_seen_ms: i64,
+    pub encounter_count: i64,
+    pub total_seconds: i64,
+    pub co_players: Vec<(Option<String>, String, Option<String>)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CachedUserProfileDetail {
+    pub display_name: String,
+    pub bio: String,
+    pub status_description: String,
+    pub pronouns: String,
+    pub trust_rank: Option<String>,
+    pub account_created_at: Option<String>,
+    pub last_platform: Option<String>,
+    pub age_verified: bool,
+    pub is_vrc_plus: bool,
+    pub thumbnail_url: Option<String>,
+    pub updated_at: i64,
 }

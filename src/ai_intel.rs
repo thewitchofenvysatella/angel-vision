@@ -214,6 +214,260 @@ fn call_ai_endpoint(
     }
 }
 
+/// Sends a captured VRChat PNG screenshot to Gemini Vision or a configured OpenAI-compatible Vision endpoint
+/// to identify all visible player nametags in the vicinity and detect any nameplate talking/mic icons.
+pub fn analyze_vrchat_screenshot_nametags(
+    settings: &AppSettings,
+    api_key: &str,
+    png_bytes: &[u8],
+    lobby_player_names: &[String],
+    matched_keywords: &[String],
+    snippet: &str,
+) -> Result<(Vec<String>, Vec<String>, String, String), String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    if png_bytes.is_empty() {
+        return Err("Empty screenshot image".to_string());
+    }
+    let b64 = B64.encode(png_bytes);
+    let lobby_hint = if lobby_player_names.is_empty() {
+        "Unknown".to_string()
+    } else {
+        lobby_player_names.iter().take(60).cloned().collect::<Vec<_>>().join(", ")
+    };
+    let prompt = format!(
+        "You are assisting a VRChat instance moderator identifying who is physically nearby in a VRChat screenshot right after an offensive phrase ({kws}) was detected (transcript: \"{snip}\").\n\
+         Known lobby display names (for spelling reference): {lobby}\n\n\
+         Examine ONLY the attached screenshot carefully:\n\
+         1. Extract EVERY visible VRChat floating nameplate / overhead username in the image (`visible_names`). Match exact spelling to the lobby list where clear, or transcribe what is readable.\n\
+         2. Identify any nameplate that visibly shows an active speaking / microphone / voice icon, glowing talk outline, or active chatbox bubble (`talking_cues`).\n\
+         3. Write a brief 1-sentence scene observation (`summary`). Do NOT guess names not visible in the screenshot.\n\n\
+         Respond ONLY with valid JSON:\n\
+         {{\"visible_names\":[\"Name1\",\"Name2\"],\"talking_cues\":[\"Name1\"],\"summary\":\"...\"}}",
+        kws = matched_keywords.join(", "),
+        snip = snippet.chars().take(120).collect::<String>(),
+        lobby = lobby_hint,
+    );
+
+    let is_custom = settings
+        .ai_provider
+        .trim()
+        .eq_ignore_ascii_case("custom_openai");
+    let (raw_text, model_used) = if is_custom {
+        let endpoint = settings.ai_custom_endpoint.trim();
+        if endpoint.is_empty() {
+            return Err("Custom AI endpoint URL is empty. Configure it in Settings -> AI Research.".to_string());
+        }
+        let model = if settings.ai_custom_model.trim().is_empty() {
+            "gpt-4o-mini".to_string()
+        } else {
+            settings.ai_custom_model.trim().to_string()
+        };
+        let agent = build_ai_http_agent();
+        let body = json!({
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": "Extract VRChat nameplate usernames accurately. Reply with valid JSON only." },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": prompt },
+                        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", b64) } }
+                    ]
+                }
+            ]
+        });
+        let mut req = agent.post(endpoint).header("Content-Type", "application/json");
+        if !api_key.trim().is_empty() {
+            req = req.header("Authorization", &format!("Bearer {}", api_key.trim()));
+        }
+        let mut resp = req
+            .send_json(&body)
+            .map_err(|e| format!("Vision AI network error: {}", e))?;
+        let status = resp.status().as_u16();
+        let raw = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Vision AI read error: {}", e))?;
+        if status >= 400 {
+            return Err(format!("Vision AI HTTP {}: {}", status, raw.chars().take(200).collect::<String>()));
+        }
+        let val: Value = serde_json::from_str(&raw).map_err(|e| format!("Vision JSON parse: {}", e))?;
+        let text = val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        (text, format!("custom:{}", model))
+    } else {
+        let key = api_key.trim();
+        if key.is_empty() {
+            return Err("No Gemini API key configured. Add your free Google AI Studio key in Settings -> AI Research.".to_string());
+        }
+        let model = if settings.ai_gemini_model.trim().is_empty() {
+            "gemini-2.5-flash".to_string()
+        } else {
+            settings.ai_gemini_model.trim().to_string()
+        };
+        let agent = build_ai_http_agent();
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            model, key
+        );
+        let body = json!({
+            "contents": [{
+                "parts": [
+                    { "text": prompt },
+                    { "inlineData": { "mimeType": "image/png", "data": b64 } }
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 700
+            }
+        });
+        let mut resp = agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send_json(&body)
+            .map_err(|e| format!("Gemini Vision network error: {}", e))?;
+        let status = resp.status().as_u16();
+        let raw = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Gemini Vision read error: {}", e))?;
+        if status >= 400 {
+            let err_msg = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("error")?.get("message")?.as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| raw.chars().take(220).collect());
+            return Err(format!("Gemini Vision HTTP {}: {}", status, err_msg));
+        }
+        let val: Value = serde_json::from_str(&raw).map_err(|e| format!("Gemini Vision JSON: {}", e))?;
+        let mut combined = String::new();
+        if let Some(parts) = val
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+        {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(t);
+                }
+            }
+        }
+        (combined, format!("gemini:{}", model))
+    };
+
+    let trimmed = raw_text.trim();
+    let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if e > s { &trimmed[s..=e] } else { trimmed }
+    } else {
+        trimmed
+    };
+    let mut visible_names = Vec::new();
+    let mut talking_cues = Vec::new();
+    let mut summary = String::new();
+    if let Ok(v) = serde_json::from_str::<Value>(json_slice) {
+        if let Some(arr) = v.get("visible_names").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(n) = item.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if !visible_names.iter().any(|x: &String| x.eq_ignore_ascii_case(n)) {
+                        visible_names.push(n.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(arr) = v.get("talking_cues").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(n) = item.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if !talking_cues.iter().any(|x: &String| x.eq_ignore_ascii_case(n)) {
+                        talking_cues.push(n.to_string());
+                    }
+                }
+            }
+        }
+        summary = v
+            .get("summary")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    } else {
+        summary = trimmed.chars().take(240).collect();
+    }
+    Ok((visible_names, talking_cues, summary, model_used))
+}
+
+/// Smart Watchlist investigation: searches web + VRChat name occurrences + likely ban-evader leetspeak/variant branches.
+pub fn investigate_watchlist_name_web(
+    settings: &AppSettings,
+    api_key: &str,
+    username: &str,
+    vrc_search_hits: &[String],
+    local_variants: &[String],
+) -> Result<AiIntelReport, String> {
+    let dn = username.trim();
+    if dn.is_empty() {
+        return Err("Username cannot be empty".to_string());
+    }
+    let prompt = format!(
+        "You are a VRChat trust & safety researcher helping check if \"{name}\" has multiple VRChat accounts, ban-evader name variations, or public web occurrences.\n\
+         VRChat API User Search Hits: {vrc}\n\
+         Local Encounter / DB Similar Names: {loc}\n\n\
+         Tasks (use Google Search if enabled; do NOT invent facts):\n\
+         1. Summarize any public web occurrences (VRChat lists, X/Twitter, Discord mentions, Booth, Reddit, Twitch/YouTube) tied to \"{name}\".\n\
+         2. List likely ban-evader / leetspeak / numeric suffix branch patterns or matched VRChat variants seen in the data.\n\
+         3. Give a verdict.\n\n\
+         Respond ONLY with valid JSON:\n\
+         {{\"verdict\":\"SAFE|SUSPICIOUS|POSSIBLE_ALT|REPEAT_OFFENDER_PATTERN|UNKNOWN\",\"summary\":\"2-3 sentence factual summary\",\"findings\":[\"finding 1\"],\"matched_variants\":[\"alt1\",\"alt2\"],\"sources\":[\"url or source\"]}}",
+        name = dn,
+        vrc = if vrc_search_hits.is_empty() {
+            "None".to_string()
+        } else {
+            vrc_search_hits.join(", ")
+        },
+        loc = if local_variants.is_empty() {
+            "None".to_string()
+        } else {
+            local_variants.join(", ")
+        },
+    );
+    let (raw_text, mut grounding_sources, provider, model) =
+        call_ai_endpoint(settings, api_key, &prompt)?;
+    let (verdict, summary, findings, matched_variants, parsed_sources) =
+        parse_structured_ai_json(&raw_text, "UNKNOWN");
+    for s in parsed_sources {
+        if !grounding_sources.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+            grounding_sources.push(s);
+        }
+    }
+    Ok(AiIntelReport {
+        id: Uuid::new_v4().to_string(),
+        report_type: "watchlist_web_lookup".to_string(),
+        target_key: dn.to_ascii_lowercase(),
+        target_label: dn.to_string(),
+        provider,
+        model,
+        verdict,
+        summary,
+        findings,
+        matched_variants,
+        sources: grounding_sources,
+        timestamp: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
 fn call_gemini_generate(
     api_key: &str,
     model: &str,

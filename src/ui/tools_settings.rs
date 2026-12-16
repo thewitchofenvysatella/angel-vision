@@ -1,8 +1,10 @@
 use crate::engine::{SentinelEngine, Snapshot};
-use crate::models::{AutoModRule, CustomOscToggle, PersonaPreset, VrcConfigSettings};
+use crate::models::{
+    AutoModRule, CustomOscToggle, PersonaPreset, VrcConfigSettings, MODERATION_REASON_CODES,
+};
 use crate::theme::{
-    self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT, SEV_CRITICAL, SEV_HIGH,
-    SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN, TEXT_MUTED,
+    self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GOLD, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT, SEV_CRITICAL,
+    SEV_HIGH, SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN, TEXT_MUTED,
 };
 use crate::ui::helpers::{fmt_rel_ago, fmt_ts_short, mask_str, mod_hl_tuple, PlayerModalTarget};
 use crate::ui::overlays::{classify_mod_action_bucket, OverlayState};
@@ -12,7 +14,7 @@ use uuid::Uuid;
 
 pub struct ToolsSettingsState {
     // Moderation & Chat
-    pub mod_subtab: u8, // 0=AutoMod Rules & Incidents, 1=Live OSC Chatbox Feed, 2=Instance Mod Actions Log
+    pub mod_subtab: u8, // 0=AutoMod Rules & Incidents, 1=Live OSC Chatbox Feed, 2=Instance Mod Actions Log, 3=Voice Speaker Trace, 4=F12 Reports Archive
     pub editing_rule_id: Option<String>,
     pub rule_name: String,
     pub rule_type: String,
@@ -29,6 +31,13 @@ pub struct ToolsSettingsState {
     pub mod_log_filter: String,
     pub mod_log_search: String,
     pub capturing_sfx_hotkey: bool,
+    pub report_day_filter: String,
+    pub report_instance_filter: String,
+    pub report_code_filter: String,
+    pub report_tag_filter: String,
+    pub report_search: String,
+    pub report_sort_by: String,
+    pub trace_test_keyword: String,
 
     // VRC+ & Tools
     pub tools_subtab: u8, // 0=VRC+ Persona Presets, 1=Custom OSC Toggles, 2=World/User Search & Launcher
@@ -77,6 +86,13 @@ impl Default for ToolsSettingsState {
             mod_log_filter: "all".to_string(),
             mod_log_search: String::new(),
             capturing_sfx_hotkey: false,
+            report_day_filter: String::new(),
+            report_instance_filter: String::new(),
+            report_code_filter: "all".to_string(),
+            report_tag_filter: "all".to_string(),
+            report_search: String::new(),
+            report_sort_by: "newest".to_string(),
+            trace_test_keyword: String::new(),
             tools_subtab: 0,
             preset_name: String::new(),
             preset_status: "active".to_string(),
@@ -156,6 +172,26 @@ pub fn render_moderation_chat(
             .clicked()
             {
                 state.mod_subtab = 2;
+            }
+            if theme::pill_toggle_button(
+                ui,
+                &format!("Voice Speaker Trace ({})", snap.speaker_suspect_tallies.len()),
+                state.mod_subtab == 3,
+                ACCENT_CYAN,
+            )
+            .clicked()
+            {
+                state.mod_subtab = 3;
+            }
+            if theme::pill_toggle_button(
+                ui,
+                &format!("F12 Reports Archive ({})", snap.field_mod_reports.len()),
+                state.mod_subtab == 4,
+                ACCENT_GOLD,
+            )
+            .clicked()
+            {
+                state.mod_subtab = 4;
             }
         },
         |ui| {
@@ -548,7 +584,7 @@ pub fn render_moderation_chat(
                 ui.add_space(2.0);
             }
         });
-    } else {
+    } else if state.mod_subtab == 2 {
         // Tab 2: Instance Moderation Actions Log (Vote Kicks, Actual Kicks, Bans, Warnings Sent, Shields)
         let source_list: Vec<crate::models::InstanceActionLog> = if state.mod_log_only_current_inst {
             snap.recent_instance_actions
@@ -705,6 +741,434 @@ pub fn render_moderation_chat(
                     });
                     ui.add_space(2.0);
                 }
+            }
+        });
+    } else if state.mod_subtab == 3 {
+        // Tab 3: AI Voice Speaker Trace (Voicemod Alarm -> Instant VRChat Frame -> Gemini/AI Nametag Intersection)
+        theme::card_frame().show(ui, |ui| {
+            let mut s = snap.settings.clone();
+            theme::split_header_row(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("AI Voice Speaker Trace & Progressive Offender Narrowing")
+                            .size(12.5)
+                            .strong()
+                            .color(ACCENT_CYAN),
+                    );
+                },
+                |ui| {
+                    if ui
+                        .small_button("Capture & ID Nearby Now")
+                        .on_hover_text("Captures VRChat window right now and asks configured AI Vision model for visible nametags")
+                        .clicked()
+                    {
+                        let kw = state.trace_test_keyword.trim();
+                        let kws = if kw.is_empty() {
+                            vec!["manual_trace".to_string()]
+                        } else {
+                            vec![kw.to_string()]
+                        };
+                        engine.trigger_speaker_trace_now("Manual capture test".to_string(), kws);
+                    }
+                    if theme::danger_button(ui, "Clear Trace History").clicked() {
+                        engine.clear_speaker_traces();
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut s.voice_break_ai_screenshot_enabled,
+                        "Auto-Capture VRChat Screenshot & AI Identify Nametags when Voice Rule / Voicemod Alarm fires",
+                    )
+                    .changed()
+                {
+                    engine.update_settings(s);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.trace_test_keyword)
+                        .desired_width(150.0)
+                        .hint_text("Test keyword tag..."),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "Note (VRChat ToS Compliant): VRChat does not log remote voice-to-speaker metadata in output logs or OSC. \
+                     Each time an offensive word triggers the alarm, Angel Vision screenshots the VRChat window, extracts visible nametags + active mic icons via Vision AI, \
+                     and intersects repeat sightings across alarms to single out who stays near the mic when slurs occur.",
+                )
+                .size(10.0)
+                .color(TEXT_DIM),
+            );
+        });
+
+        ui.add_space(5.0);
+        ui.columns(2, |cols| {
+            {
+                let ui = &mut cols[0];
+                theme::highlighted_card_frame(ACCENT_GOLD, BG_CARD_ALT).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Progressive Narrowed Suspects Leaderboard ({})",
+                            snap.speaker_suspect_tallies.len()
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(ACCENT_GOLD),
+                    );
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("speaker_suspect_tally_scroll")
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            if snap.speaker_suspect_tallies.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No speaker trace hits yet. When a voice rule fires (or click 'Capture & ID Nearby Now'), repeated suspects appear ranked here.",
+                                    )
+                                    .size(10.8)
+                                    .color(TEXT_DIM),
+                                );
+                            }
+                            for (idx, t) in snap.speaker_suspect_tallies.iter().enumerate() {
+                                let col = if idx == 0 && (t.hit_count >= 2 || t.talking_badge_hits >= 1) {
+                                    SEV_CRITICAL
+                                } else if t.hit_count >= 2 {
+                                    SEV_HIGH
+                                } else {
+                                    ACCENT_CYAN
+                                };
+                                theme::highlighted_card_frame(col, BG_CARD).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        theme::badge_pill(ui, &format!("#{}", idx + 1), col);
+                                        let hl = mod_hl_tuple(snap, t.user_id.as_deref(), Some(&t.user_key), &t.display_name);
+                                        if theme::highlighted_username_button(
+                                            ui,
+                                            &mask_str(&t.display_name, sm),
+                                            hl,
+                                            TEXT_MAIN,
+                                            11.5,
+                                        )
+                                        .clicked()
+                                        {
+                                            *modal = Some(PlayerModalTarget::open_basic(
+                                                t.user_key.clone(),
+                                                t.user_id.clone(),
+                                                t.display_name.clone(),
+                                            ));
+                                        }
+                                        theme::badge_pill(ui, &format!("{}x frame hits", t.hit_count), SEV_WARNING);
+                                        if t.talking_badge_hits > 0 {
+                                            theme::badge_pill(ui, &format!("{}x MIC ICON", t.talking_badge_hits), SEV_CRITICAL);
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("Report (F12)").clicked() {
+                                                overlay_state.f12_preselect_user =
+                                                    Some((t.user_id.clone(), t.display_name.clone()));
+                                                overlay_state.show_f12_report_overlay = true;
+                                            }
+                                        });
+                                    });
+                                    if !t.matched_keywords.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Keywords:").size(10.0).color(TEXT_DIM));
+                                            for kw in &t.matched_keywords {
+                                                theme::badge_pill(ui, kw, SEV_HIGH);
+                                            }
+                                            ui.label(
+                                                RichText::new(fmt_rel_ago(t.last_seen_ms))
+                                                    .size(10.0)
+                                                    .color(TEXT_DIM),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.add_space(3.0);
+                            }
+                        });
+                });
+            }
+            {
+                let ui = &mut cols[1];
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Captured Frame Incidents ({})",
+                            snap.speaker_trace_incidents.len()
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(ACCENT_PURPLE),
+                    );
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("speaker_trace_incidents_scroll")
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            for inc in &snap.speaker_trace_incidents {
+                                let col = if !inc.talking_cue_names.is_empty() {
+                                    SEV_CRITICAL
+                                } else if inc.error.is_some() {
+                                    SEV_WARNING
+                                } else {
+                                    ACCENT_BLUE
+                                };
+                                theme::highlighted_card_frame(col, BG_CARD_ALT).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        theme::badge_pill(ui, &inc.provider, ACCENT_PURPLE);
+                                        for kw in &inc.matched_keywords {
+                                            theme::badge_pill(ui, kw, SEV_CRITICAL);
+                                        }
+                                        ui.label(RichText::new(fmt_ts_short(inc.timestamp)).size(10.0).color(TEXT_DIM));
+                                        if let Some(ref sp) = inc.screenshot_path {
+                                            if ui.small_button("Open Capture").clicked() {
+                                                crate::win32::open_external_url(sp);
+                                            }
+                                        }
+                                    });
+                                    ui.label(RichText::new(format!("Snippet: \"{}\"", inc.snippet)).size(10.5).color(TEXT_MUTED));
+                                    if !inc.identified_names.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Nametags:").size(10.0).color(TEXT_DIM));
+                                            for n in &inc.identified_names {
+                                                let talking = inc.talking_cue_names.iter().any(|t| t.eq_ignore_ascii_case(n));
+                                                theme::badge_pill(
+                                                    ui,
+                                                    &if talking { format!("🎤 {}", n) } else { n.clone() },
+                                                    if talking { SEV_CRITICAL } else { ACCENT_CYAN },
+                                                );
+                                            }
+                                        });
+                                    }
+                                    ui.label(RichText::new(&inc.ai_summary).size(10.3).color(TEXT_MAIN));
+                                    if let Some(ref err) = inc.error {
+                                        ui.label(RichText::new(format!("Error: {}", err)).size(10.0).color(SEV_HIGH));
+                                    }
+                                });
+                                ui.add_space(3.0);
+                            }
+                        });
+                });
+            }
+        });
+    } else {
+        // Tab 4: F12 Moderation Reports Archive (Sortable & Filterable by Day, Time, Instance, Code 01-40, Tag)
+        theme::card_frame().show(ui, |ui| {
+            theme::split_header_row(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "F12 Field Moderation Reports Archive ({})",
+                            snap.field_mod_reports.len()
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(ACCENT_GOLD),
+                    );
+                },
+                |ui| {
+                    if ui
+                        .small_button("+ Open F12 Radial Report Menu")
+                        .clicked()
+                    {
+                        overlay_state.show_f12_report_overlay = true;
+                    }
+                },
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.report_search)
+                        .desired_width(180.0)
+                        .hint_text("Search username, comment, UID..."),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.report_day_filter)
+                        .desired_width(105.0)
+                        .hint_text("Day YYYY-MM-DD"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.report_instance_filter)
+                        .desired_width(150.0)
+                        .hint_text("World / Instance..."),
+                );
+                ui.label(RichText::new("Sort:").size(10.0).color(TEXT_DIM));
+                for (sk, lbl) in [
+                    ("newest", "Time (Newest)"),
+                    ("oldest", "Time (Oldest)"),
+                    ("code", "Code"),
+                    ("day", "Day"),
+                    ("user", "Username"),
+                ] {
+                    if theme::pill_toggle_button(ui, lbl, state.report_sort_by == sk, ACCENT_CYAN)
+                        .clicked()
+                    {
+                        state.report_sort_by = sk.to_string();
+                    }
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Filter Code:").size(10.0).color(TEXT_DIM));
+                if theme::pill_toggle_button(ui, "All Codes", state.report_code_filter == "all", ACCENT_GOLD).clicked() {
+                    state.report_code_filter = "all".to_string();
+                }
+                for (code, desc) in MODERATION_REASON_CODES.iter() {
+                    let used = snap
+                        .field_mod_reports
+                        .iter()
+                        .any(|r| r.codes.iter().any(|c| c == code));
+                    if !used && state.report_code_filter != *code {
+                        continue;
+                    }
+                    if theme::pill_toggle_button(ui, code, state.report_code_filter == *code, ACCENT_PURPLE)
+                        .on_hover_text(*desc)
+                        .clicked()
+                    {
+                        state.report_code_filter = code.to_string();
+                    }
+                }
+                if !snap.custom_tags.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Tag:").size(10.0).color(TEXT_DIM));
+                    if theme::pill_toggle_button(ui, "All Tags", state.report_tag_filter == "all", ACCENT_CYAN).clicked() {
+                        state.report_tag_filter = "all".to_string();
+                    }
+                    for ct in snap.custom_tags.iter().take(10) {
+                        if theme::pill_toggle_button(ui, &ct.name, state.report_tag_filter == ct.name, ACCENT_CYAN).clicked() {
+                            state.report_tag_filter = ct.name.clone();
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(5.0);
+        let rq = state.report_search.trim().to_ascii_lowercase();
+        let dq = state.report_day_filter.trim().to_ascii_lowercase();
+        let iq = state.report_instance_filter.trim().to_ascii_lowercase();
+        let mut filtered: Vec<crate::models::FieldModReport> = snap
+            .field_mod_reports
+            .iter()
+            .filter(|r| {
+                if state.report_code_filter != "all"
+                    && !r.codes.iter().any(|c| c == &state.report_code_filter)
+                {
+                    return false;
+                }
+                if state.report_tag_filter != "all"
+                    && !r
+                        .tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&state.report_tag_filter))
+                {
+                    return false;
+                }
+                if !dq.is_empty() && !r.day_key.to_ascii_lowercase().contains(&dq) {
+                    return false;
+                }
+                if !iq.is_empty() {
+                    let wn = r.world_name.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let loc = r.instance_location.as_deref().unwrap_or("").to_ascii_lowercase();
+                    if !wn.contains(&iq) && !loc.contains(&iq) {
+                        return false;
+                    }
+                }
+                if !rq.is_empty() {
+                    let hit = r.target_display_name.to_ascii_lowercase().contains(&rq)
+                        || r.target_user_id.as_deref().unwrap_or("").to_ascii_lowercase().contains(&rq)
+                        || r.comments.to_ascii_lowercase().contains(&rq)
+                        || r.codes.iter().any(|c| c.contains(&rq));
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        match state.report_sort_by.as_str() {
+            "oldest" => filtered.sort_by_key(|r| r.timestamp),
+            "code" => filtered.sort_by(|a, b| a.format_codes_only().cmp(&b.format_codes_only()).then_with(|| b.timestamp.cmp(&a.timestamp))),
+            "day" => filtered.sort_by(|a, b| b.day_key.cmp(&a.day_key).then_with(|| b.timestamp.cmp(&a.timestamp))),
+            "user" => filtered.sort_by(|a, b| a.target_display_name.to_ascii_lowercase().cmp(&b.target_display_name.to_ascii_lowercase())),
+            _ => filtered.sort_by(|a, b| b.timestamp.cmp(&a.timestamp)),
+        }
+
+        egui::ScrollArea::vertical().id_salt("f12_reports_vault_scroll").show(ui, |ui| {
+            if filtered.is_empty() {
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("No saved F12 moderation reports matching filters. Press F12 anytime to file one.")
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                });
+            }
+            for r in &filtered {
+                theme::highlighted_card_frame(ACCENT_GOLD, BG_CARD_ALT).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        theme::badge_pill(ui, &r.day_key, ACCENT_BLUE);
+                        theme::badge_pill(ui, &fmt_ts_short(r.timestamp), TEXT_DIM);
+                        for code in &r.codes {
+                            let desc = MODERATION_REASON_CODES
+                                .iter()
+                                .find(|(c, _)| c == &code.as_str())
+                                .map(|(_, d)| *d)
+                                .unwrap_or("Moderation Code");
+                            theme::badge_pill(
+                                ui,
+                                &format!("{} | {}", code, theme::truncate_ellipsis(desc, 26)),
+                                SEV_CRITICAL,
+                            );
+                        }
+                        if ui
+                            .button(RichText::new(mask_str(&r.target_display_name, sm)).strong().color(TEXT_MAIN))
+                            .clicked()
+                        {
+                            *modal = Some(PlayerModalTarget::open_basic(
+                                r.target_user_id
+                                    .clone()
+                                    .unwrap_or_else(|| r.target_display_name.to_ascii_lowercase()),
+                                r.target_user_id.clone(),
+                                r.target_display_name.clone(),
+                            ));
+                        }
+                        if let Some(wn) = &r.world_name {
+                            theme::badge_pill(ui, &theme::truncate_ellipsis(&mask_str(wn, sm), 24), ACCENT_CYAN);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::danger_button(ui, "Del").clicked() {
+                                engine.delete_field_mod_report(&r.id);
+                            }
+                            if ui.small_button("Copy Full Report").clicked() {
+                                ui.ctx().copy_text(r.format_structured_report());
+                                state.status_feedback = Some(format!("Copied full report for {}", r.target_display_name));
+                            }
+                            if ui.small_button("Copy Codes").clicked() {
+                                ui.ctx().copy_text(r.format_codes_only());
+                                state.status_feedback = Some(format!("Copied code(s): {}", r.format_codes_only()));
+                            }
+                        });
+                    });
+                    if !r.tags.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for t in &r.tags {
+                                theme::badge_pill(ui, t, ACCENT_PURPLE);
+                            }
+                        });
+                    }
+                    if !r.video_clip_link.trim().is_empty() {
+                        ui.label(RichText::new(format!("Video Clip: {}", r.video_clip_link)).size(10.5).color(ACCENT_CYAN));
+                    }
+                    if !r.comments.trim().is_empty() {
+                        ui.label(RichText::new(format!("Comments: {}", r.comments)).size(10.8).color(TEXT_MAIN));
+                    }
+                });
+                ui.add_space(3.0);
             }
         });
     }
@@ -1381,12 +1845,13 @@ pub fn render_settings_view(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Quick Keys:").size(10.0).color(TEXT_DIM));
-                    for preset in ["F8", "F9", "F10", "F11", "F12", "Ctrl+Alt+F9", "Numpad1", "Numpad2", "Pause"] {
+                    for preset in ["F8", "F9", "F10", "F11", "Ctrl+Alt+F9", "Numpad1", "Numpad2", "Pause"] {
                         if ui.small_button(preset).clicked() {
                             s.rule_hotkey_sfx_combo = preset.to_string();
                             changed = true;
                         }
                     }
+                    ui.label(RichText::new("(F12 reserved for Radial Report Menu)").size(9.5).color(TEXT_DIM));
                 });
 
                 ui.horizontal_wrapped(|ui| {
@@ -1395,6 +1860,12 @@ pub fn render_settings_view(
                         .changed();
                     changed |= ui
                         .checkbox(&mut s.rule_hotkey_sfx_on_join_rules, "Trigger on Join / Account AutoMod Rules")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut s.voice_break_ai_screenshot_enabled,
+                            "Auto-Screenshot VRChat & AI Identify Nearby Nametags on Voice Alarm",
+                        )
                         .changed();
                     ui.label("Cooldown:");
                     let mut cd = s.rule_hotkey_sfx_cooldown_secs.clamp(2, 120) as i32;

@@ -3,8 +3,9 @@ use crate::models::{
     AutoShieldFlags, CustomTag, NoteEntityType, Severity, WatchlistEntry, WatchlistSubscription,
 };
 use crate::theme::{
-    self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT, SEV_CRITICAL, SEV_HIGH,
-    SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN, TEXT_MUTED,
+    self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GOLD, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT,
+    BORDER_CRISP, SEV_CRITICAL, SEV_HIGH, SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN,
+    TEXT_MUTED,
 };
 use crate::ui::helpers::{
     fmt_rel_ago, fmt_ts, mask_str, render_associate_and_cluster_pills, render_entity_tag_chips,
@@ -15,9 +16,11 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 pub struct WatchlistViewState {
-    pub main_tab: u8, // 0=Watchlist, 1=Alerts, 2=Tag Registry, 3=Profile Edits, 4=Feeds
+    pub main_tab: u8, // 0=Watchlist, 1=Tag Registry, 2=Profile Edits, 3=Feeds
     pub show_add_form: bool,
     pub alert_cat_filter: String,
+    pub alert_sev_filter: String,
+    pub alert_search: String,
     pub entity_filter: String,
     pub search_filter: String,
     pub severity_filter: Option<Severity>,
@@ -33,6 +36,8 @@ pub struct WatchlistViewState {
     pub form_alert_offline: bool,
     pub form_sound: bool,
     pub form_tts: bool,
+    pub form_ban_evader_branch: bool,
+    pub form_branch_aliases: String,
     pub vrc_picker_query: String,
     pub new_tag_name: String,
     pub new_tag_color: String,
@@ -43,6 +48,7 @@ pub struct WatchlistViewState {
     pub sub_url: String,
     pub import_status: Option<String>,
     pub expanded_cards: HashSet<String>,
+    pub alias_edit_buf: std::collections::HashMap<String, String>,
 }
 
 impl Default for WatchlistViewState {
@@ -51,6 +57,8 @@ impl Default for WatchlistViewState {
             main_tab: 0,
             show_add_form: false,
             alert_cat_filter: "all".to_string(),
+            alert_sev_filter: "all".to_string(),
+            alert_search: String::new(),
             entity_filter: "all".to_string(),
             search_filter: String::new(),
             severity_filter: None,
@@ -66,6 +74,8 @@ impl Default for WatchlistViewState {
             form_alert_offline: false,
             form_sound: true,
             form_tts: true,
+            form_ban_evader_branch: true,
+            form_branch_aliases: String::new(),
             vrc_picker_query: String::new(),
             new_tag_name: String::new(),
             new_tag_color: "#ef4444".to_string(),
@@ -76,6 +86,7 @@ impl Default for WatchlistViewState {
             sub_url: String::new(),
             import_status: None,
             expanded_cards: HashSet::new(),
+            alias_edit_buf: std::collections::HashMap::new(),
         }
     }
 }
@@ -88,10 +99,9 @@ pub fn render(
     modal: &mut Option<PlayerModalTarget>,
 ) {
     let sm = snap.settings.streamer_mode_enabled;
-    let unread = snap.alerts.iter().filter(|a| !a.acknowledged).count();
 
-    // Unified Full-Width Top Subtab Bar (safe split header)
-    let cur_tab = state.main_tab;
+    // Unified Full-Width Top Subtab Bar (Watchlist & Alerts separated)
+    let cur_tab = state.main_tab.min(3);
     let mut next_tab: Option<u8> = None;
     theme::split_header_row(
         ui,
@@ -108,9 +118,9 @@ pub fn render(
             }
             if theme::pill_toggle_button(
                 ui,
-                &format!("Alerts ({})", unread),
+                &format!("Tags ({})", snap.custom_tags.len()),
                 cur_tab == 1,
-                SEV_CRITICAL,
+                ACCENT_PURPLE,
             )
             .clicked()
             {
@@ -118,9 +128,9 @@ pub fn render(
             }
             if theme::pill_toggle_button(
                 ui,
-                &format!("Tags ({})", snap.custom_tags.len()),
+                &format!("Edits ({})", snap.profile_changes.len()),
                 cur_tab == 2,
-                ACCENT_PURPLE,
+                ACCENT_BLUE,
             )
             .clicked()
             {
@@ -128,23 +138,13 @@ pub fn render(
             }
             if theme::pill_toggle_button(
                 ui,
-                &format!("Edits ({})", snap.profile_changes.len()),
-                cur_tab == 3,
-                ACCENT_BLUE,
-            )
-            .clicked()
-            {
-                next_tab = Some(3);
-            }
-            if theme::pill_toggle_button(
-                ui,
                 &format!("Feeds ({})", snap.watchlist_subscriptions.len()),
-                cur_tab == 4,
+                cur_tab == 3,
                 ACCENT_CYAN,
             )
             .clicked()
             {
-                next_tab = Some(4);
+                next_tab = Some(3);
             }
         },
         |ui| {
@@ -205,8 +205,171 @@ pub fn render(
 
     ui.add_space(5.0);
 
-    match state.main_tab {
+    match cur_tab {
         0 => {
+            // Always-accessible Smart Watchlist Add + VRChat/AI Multi-Occurrence Lookup strip
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Add New Watch / Smart User & Ban-Evader Lookup")
+                            .size(11.5)
+                            .strong()
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.vrc_picker_query)
+                            .desired_width(210.0)
+                            .hint_text("Search username or paste usr_..."),
+                    );
+                    if ui.small_button("Search VRChat Users").clicked()
+                        && !state.vrc_picker_query.trim().is_empty()
+                    {
+                        engine.search_users(state.vrc_picker_query.trim().to_string());
+                    }
+                    if ui
+                        .small_button("AI Web & Variant Check")
+                        .on_hover_text("Searches VRChat + local encounters + AI analysis for ban evaders, alts & web occurrences")
+                        .clicked()
+                        && !state.vrc_picker_query.trim().is_empty()
+                    {
+                        engine.investigate_watchlist_username(state.vrc_picker_query.trim().to_string());
+                    }
+                    if theme::pill_toggle_button(
+                        ui,
+                        if state.show_add_form { "Hide Full Form" } else { "+ Add New Watch" },
+                        state.show_add_form,
+                        ACCENT_GOLD,
+                    )
+                    .clicked()
+                    {
+                        if !state.show_add_form && !state.vrc_picker_query.trim().is_empty() {
+                            let q = state.vrc_picker_query.trim().to_string();
+                            state.form_type = "user".to_string();
+                            if state.form_target.trim().is_empty() {
+                                state.form_target = q.clone();
+                            }
+                            if state.form_display.trim().is_empty() {
+                                state.form_display = q;
+                            }
+                        }
+                        state.show_add_form = !state.show_add_form;
+                    }
+                    if !state.vrc_picker_query.trim().is_empty()
+                        && ui.small_button("+ Quick Watch User (Branched)").clicked()
+                    {
+                        let q = state.vrc_picker_query.trim().to_string();
+                        let mut entry = WatchlistEntry {
+                            id: format!("wl-user-{}", q.to_ascii_lowercase()),
+                            entity_type: "user".to_string(),
+                            target_value: q.clone(),
+                            display_name: q,
+                            severity: Severity::High,
+                            priority: 2,
+                            tags: Vec::new(),
+                            notes: "Added via Quick Watch (Ban-Evader Branched)".to_string(),
+                            alert_on_join: true,
+                            alert_on_online: true,
+                            alert_on_offline: false,
+                            sound_enabled: true,
+                            tts_enabled: true,
+                            silent: false,
+                            auto_shield: AutoShieldFlags::default(),
+                            last_known_state: "unknown".to_string(),
+                            last_known_location: None,
+                            last_status_change: None,
+                            created_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: chrono::Utc::now().timestamp_millis(),
+                        };
+                        entry.set_ban_evader_branch(true);
+                        engine.upsert_watchlist(entry);
+                        state.import_status = Some("Added user to Watchlist with Ban-Evader Branching ON.".to_string());
+                    }
+                });
+
+                if !snap.user_search_results.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("VRChat Search Hits ({}) — click to Watch or Inspect:", snap.user_search_results.len()))
+                            .size(10.0)
+                            .color(TEXT_DIM),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for hit in snap.user_search_results.iter().take(8) {
+                            theme::highlighted_card_frame(BORDER_CRISP, BG_CARD).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&hit.display_name)
+                                            .size(10.8)
+                                            .strong()
+                                            .color(TEXT_MAIN),
+                                    );
+                                    theme::badge_pill(ui, &hit.trust_rank, ACCENT_BLUE);
+                                    if ui.small_button("+ Watch (Branched)").clicked() {
+                                        let mut entry = WatchlistEntry {
+                                            id: format!("wl-user-{}", hit.id.to_ascii_lowercase()),
+                                            entity_type: "user".to_string(),
+                                            target_value: hit.id.clone(),
+                                            display_name: hit.display_name.clone(),
+                                            severity: Severity::High,
+                                            priority: 2,
+                                            tags: Vec::new(),
+                                            notes: format!("Added from VRChat search ({})", hit.trust_rank),
+                                            alert_on_join: true,
+                                            alert_on_online: true,
+                                            alert_on_offline: false,
+                                            sound_enabled: true,
+                                            tts_enabled: true,
+                                            silent: false,
+                                            auto_shield: AutoShieldFlags::default(),
+                                            last_known_state: "unknown".to_string(),
+                                            last_known_location: None,
+                                            last_status_change: None,
+                                            created_at: chrono::Utc::now().timestamp_millis(),
+                                            updated_at: chrono::Utc::now().timestamp_millis(),
+                                        };
+                                        entry.set_ban_evader_branch(true);
+                                        entry.set_branch_aliases(vec![hit.display_name.clone()]);
+                                        engine.upsert_watchlist(entry);
+                                    }
+                                    if ui.small_button("Form").clicked() {
+                                        state.form_type = "user".to_string();
+                                        state.form_target = hit.id.clone();
+                                        state.form_display = hit.display_name.clone();
+                                        state.form_ban_evader_branch = true;
+                                        state.show_add_form = true;
+                                    }
+                                    if ui.small_button("Inspect").clicked() {
+                                        *modal = Some(PlayerModalTarget::open_basic(
+                                            hit.id.clone(),
+                                            Some(hit.id.clone()),
+                                            hit.display_name.clone(),
+                                        ));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+
+                if let Some(rep) = &snap.watchlist_ai_investigation {
+                    ui.add_space(4.0);
+                    theme::highlighted_card_frame(ACCENT_PURPLE, BG_CARD).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::badge_pill(ui, &rep.verdict, ACCENT_PURPLE);
+                            theme::badge_pill(ui, &rep.model, ACCENT_CYAN);
+                            ui.label(
+                                RichText::new(format!("AI Name & Occurrence Report: {}", rep.target_label))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MAIN),
+                            );
+                        });
+                        ui.label(RichText::new(&rep.summary).size(10.5).color(TEXT_MUTED));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+
             // Collapsible Add Watchlist Entry Form
             if state.show_add_form {
                 theme::card_frame().show(ui, |ui| {
@@ -398,6 +561,20 @@ pub fn render(
                             .hint_text("Watchlist note / context (shown immediately on join)..."),
                     );
 
+                    if state.form_type == "user" {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut state.form_ban_evader_branch,
+                                "Branch for Ban Evaders (leet/confusable skeleton & aliases)",
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.form_branch_aliases)
+                                    .desired_width(220.0)
+                                    .hint_text("Branch aliases (comma-separated)..."),
+                            );
+                        });
+                    }
+
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut state.form_alert_join, "Join Alert");
                         ui.checkbox(&mut state.form_alert_online, "Online Alert");
@@ -413,7 +590,7 @@ pub fn render(
                             } else {
                                 state.form_display.trim().to_string()
                             };
-                            engine.upsert_watchlist(WatchlistEntry {
+                            let mut entry = WatchlistEntry {
                                 id: format!("wl-{}-{}", state.form_type, tgt.to_ascii_lowercase()),
                                 entity_type: state.form_type.clone(),
                                 target_value: tgt,
@@ -434,11 +611,25 @@ pub fn render(
                                 last_status_change: None,
                                 created_at: 0,
                                 updated_at: 0,
-                            });
+                            };
+                            if state.form_type == "user" {
+                                entry.set_ban_evader_branch(state.form_ban_evader_branch);
+                                let aliases: Vec<String> = state
+                                    .form_branch_aliases
+                                    .split(',')
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if !aliases.is_empty() {
+                                    entry.set_branch_aliases(aliases);
+                                }
+                            }
+                            engine.upsert_watchlist(entry);
                             state.form_target.clear();
                             state.form_display.clear();
                             state.form_notes.clear();
                             state.form_tags.clear();
+                            state.form_branch_aliases.clear();
                             state.show_add_form = false;
                         }
                     });
@@ -522,6 +713,7 @@ pub fn render(
                         && !w.target_value.to_ascii_lowercase().contains(&fq)
                         && !w.notes.to_ascii_lowercase().contains(&fq)
                         && !w.tags.iter().any(|t| t.to_ascii_lowercase().contains(&fq))
+                        && !w.branch_aliases().iter().any(|a| a.to_ascii_lowercase().contains(&fq))
                     {
                         continue;
                     }
@@ -668,10 +860,65 @@ pub fn render(
                             }
                         });
 
-                        // Watchlist tags + attached Entity Tags
-                        if !w.tags.is_empty() {
+                        // Ban-Evader Branching controls & visible tags
+                        if w.entity_type == "user" {
+                            let branched = w.is_ban_evader_branched();
+                            let mut aliases = w.branch_aliases();
                             ui.horizontal_wrapped(|ui| {
-                                for t in &w.tags {
+                                if theme::pill_toggle_button(
+                                    ui,
+                                    if branched {
+                                        "Ban-Evader Branch: ON"
+                                    } else {
+                                        "Branch Ban Evaders"
+                                    },
+                                    branched,
+                                    ACCENT_CYAN,
+                                )
+                                .on_hover_text("Automatically flag leet-speak / confusable skeleton name variants & listed branch aliases")
+                                .clicked()
+                                {
+                                    let mut updated = w.clone();
+                                    updated.set_ban_evader_branch(!branched);
+                                    engine.upsert_watchlist(updated);
+                                }
+                                if ui
+                                    .small_button("AI Check Occurrences")
+                                    .on_hover_text("Check VRChat API, local variants & AI web analysis for multi-account occurrences")
+                                    .clicked()
+                                {
+                                    engine.investigate_watchlist_username(w.display_name.clone());
+                                }
+                                for al in &aliases {
+                                    theme::badge_pill(ui, &format!("Alias: {}", al), ACCENT_GOLD);
+                                }
+                                let buf = state.alias_edit_buf.entry(w.id.clone()).or_default();
+                                ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .desired_width(120.0)
+                                        .hint_text("+ Add alias..."),
+                                );
+                                if ui.small_button("Add Alias").clicked() {
+                                    let val = buf.trim().to_string();
+                                    if !val.is_empty() {
+                                        if !aliases.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
+                                            aliases.push(val);
+                                        }
+                                        let mut updated = w.clone();
+                                        updated.set_ban_evader_branch(true);
+                                        updated.set_branch_aliases(aliases.clone());
+                                        engine.upsert_watchlist(updated);
+                                        buf.clear();
+                                    }
+                                }
+                            });
+                        }
+
+                        // Visible Watchlist tags + attached Entity Tags
+                        let vis_tags = w.visible_tags();
+                        if !vis_tags.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for t in &vis_tags {
                                     let col = snap
                                         .custom_tags
                                         .iter()
@@ -746,102 +993,6 @@ pub fn render(
             });
         }
         1 => {
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Acknowledge All").clicked() {
-                    engine.acknowledge_all_alerts();
-                }
-                if ui.small_button("Test Alert").clicked() {
-                    engine.test_alert_popup();
-                }
-                ui.separator();
-                for (k, lbl) in [
-                    ("all", "All"),
-                    ("watchlist", "Watchlist"),
-                    ("bot_raid", "Bot Raids"),
-                    ("tag_join", "Tag Join"),
-                    ("keyword_alert", "Keywords / OCR / Audio"),
-                    ("new_account", "New Account"),
-                    ("associate_link", "Associates"),
-                    ("notes_join", "Notes"),
-                ] {
-                    if theme::pill_toggle_button(ui, lbl, state.alert_cat_filter == k, ACCENT_CYAN)
-                        .clicked()
-                    {
-                        state.alert_cat_filter = k.to_string();
-                    }
-                }
-            });
-            ui.add_space(5.0);
-            egui::ScrollArea::vertical()
-                .id_salt("alerts_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    let mut shown = 0usize;
-                    for a in &snap.alerts {
-                        if state.alert_cat_filter != "all" && a.category != state.alert_cat_filter {
-                            continue;
-                        }
-                        shown += 1;
-                        let col = theme::sev_color(a.severity);
-                        let bg = if a.acknowledged { BG_CARD } else { theme::sev_bg(a.severity) };
-                        theme::highlighted_card_frame(col, bg).show(ui, |ui| {
-                            ui.set_max_width(ui.available_width());
-                            theme::split_header_row(
-                                ui,
-                                |ui| {
-                                    theme::badge_pill(ui, a.severity.label(), col);
-                                    theme::badge_pill(ui, &a.category, ACCENT_BLUE);
-                                    ui.label(
-                                        RichText::new(theme::truncate_ellipsis(&a.title, 44))
-                                            .size(11.8)
-                                            .strong()
-                                            .color(TEXT_MAIN),
-                                    );
-                                },
-                                |ui| {
-                                    if !a.acknowledged && ui.small_button("Ack").clicked() {
-                                        engine.acknowledge_alert(&a.id);
-                                    }
-                                    if let Some(dn) = &a.display_name {
-                                        if ui.small_button("Inspect").clicked() {
-                                            *modal = Some(PlayerModalTarget::open_basic(
-                                                a.user_id
-                                                    .clone()
-                                                    .unwrap_or_else(|| dn.to_ascii_lowercase()),
-                                                a.user_id.clone(),
-                                                dn.clone(),
-                                            ));
-                                        }
-                                        if ui.small_button("Trust").clicked() {
-                                            engine.trust_ignore_user(a.user_id.as_deref(), dn);
-                                        }
-                                    }
-                                    ui.label(RichText::new(fmt_rel_ago(a.timestamp)).size(10.0).color(TEXT_DIM));
-                                },
-                            );
-                        ui.label(RichText::new(&a.message).size(11.0).color(TEXT_MUTED));
-                        if !a.tags.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for tg in &a.tags {
-                                    theme::badge_pill(ui, tg, SEV_WARNING);
-                                }
-                            });
-                        }
-                        if let Some(np) = &a.note_preview {
-                            ui.label(RichText::new(format!("Note: {}", np)).size(10.5).color(ACCENT_CYAN));
-                        }
-                    });
-                    ui.add_space(3.0);
-                }
-                if shown == 0 {
-                    theme::card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("No alerts matching this filter.").size(11.5).color(TEXT_DIM));
-                    });
-                }
-            });
-        }
-        2 => {
             theme::card_frame().show(ui, |ui| {
                 ui.label(
                     RichText::new("Create Custom Tag (Shared across Notes, Watchlist, Players & Groups)")
@@ -932,7 +1083,7 @@ pub fn render(
                     }
                 });
         }
-        3 => {
+        2 => {
             egui::ScrollArea::vertical().id_salt("prof_changes_scroll").show(ui, |ui| {
                 if snap.profile_changes.is_empty() {
                     theme::card_frame().show(ui, |ui| {
@@ -1029,4 +1180,260 @@ pub fn render(
             });
         }
     }
+}
+
+pub fn render_alerts_page(
+    ui: &mut Ui,
+    state: &mut WatchlistViewState,
+    snap: &Snapshot,
+    engine: &SentinelEngine,
+    modal: &mut Option<PlayerModalTarget>,
+) {
+    let unread = snap.alerts.iter().filter(|a| !a.acknowledged).count();
+
+    theme::split_header_row(
+        ui,
+        |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Alerts & Incident Feed ({} total | {} unread)",
+                    snap.alerts.len(),
+                    unread
+                ))
+                .size(13.0)
+                .strong()
+                .color(TEXT_MAIN),
+            );
+        },
+        |ui| {
+            if ui.small_button("Acknowledge All").clicked() {
+                engine.acknowledge_all_alerts();
+            }
+            if ui.small_button("Test Alert").clicked() {
+                engine.test_alert_popup();
+            }
+            if theme::danger_button(ui, "Clear Alerts DB").clicked() {
+                engine.clear_alerts_only();
+            }
+        },
+    );
+
+    ui.add_space(4.0);
+
+    // Search + Severity + Grouped Real Category Filter Bar
+    theme::card_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Search:").size(10.5).color(TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.alert_search)
+                    .desired_width(300.0)
+                    .hint_text("Search username, UID, message, title, world, note, or tag..."),
+            );
+            if !state.alert_search.is_empty() && ui.small_button("Clear").clicked() {
+                state.alert_search.clear();
+            }
+            ui.separator();
+            ui.label(RichText::new("Severity:").size(10.5).color(TEXT_DIM));
+            for (sk, lbl, col) in [
+                ("all", "All", ACCENT_CYAN),
+                ("critical", "Critical", SEV_CRITICAL),
+                ("high", "High", SEV_HIGH),
+                ("warning", "Warning", SEV_WARNING),
+                ("info", "Info", ACCENT_BLUE),
+            ] {
+                if theme::pill_toggle_button(ui, lbl, state.alert_sev_filter == sk, col).clicked() {
+                    state.alert_sev_filter = sk.to_string();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Category:").size(10.5).color(TEXT_DIM));
+            for (k, lbl) in [
+                ("all", "All Categories"),
+                ("watchlist", "Watchlist & Groups"),
+                ("people_notes", "Notes, Associates & Alts"),
+                ("keywords_mod", "Keywords, Speech & Mod"),
+                ("bot_crash", "Bot Raids & Assets"),
+                ("system", "System & Instance"),
+            ] {
+                if theme::pill_toggle_button(ui, lbl, state.alert_cat_filter == k, ACCENT_CYAN)
+                    .clicked()
+                {
+                    state.alert_cat_filter = k.to_string();
+                }
+            }
+        });
+    });
+
+    ui.add_space(5.0);
+
+    let fq = state.alert_search.trim().to_ascii_lowercase();
+    egui::ScrollArea::vertical()
+        .id_salt("alerts_page_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            let mut shown = 0usize;
+            for a in &snap.alerts {
+                let cat_ok = match state.alert_cat_filter.as_str() {
+                    "all" => true,
+                    "watchlist" => matches!(
+                        a.category.as_str(),
+                        "watchlist" | "watchlist_online" | "flagged_group"
+                    ),
+                    "people_notes" => matches!(
+                        a.category.as_str(),
+                        "player" | "associate_link" | "multi_account" | "profile_change" | "new_account"
+                    ),
+                    "keywords_mod" => matches!(
+                        a.category.as_str(),
+                        "keyword_alert"
+                            | "keyword_filter"
+                            | "keyword_assigned"
+                            | "automod"
+                            | "automod_chat_keyword"
+                            | "automod_rule"
+                            | "moderation"
+                            | "mod_warn"
+                            | "incident_report"
+                    ),
+                    "bot_crash" => matches!(
+                        a.category.as_str(),
+                        "bot_raid" | "ai_avatar_risk" | "crash_forensic"
+                    ),
+                    "system" => matches!(
+                        a.category.as_str(),
+                        "system" | "instance" | "instance_guard"
+                    ),
+                    other => a.category.eq_ignore_ascii_case(other),
+                };
+                if !cat_ok {
+                    continue;
+                }
+
+                let sev_ok = match state.alert_sev_filter.as_str() {
+                    "all" => true,
+                    "critical" => matches!(a.severity, Severity::Critical),
+                    "high" => matches!(a.severity, Severity::High),
+                    "warning" => matches!(a.severity, Severity::Warning),
+                    "info" => matches!(a.severity, Severity::Info | Severity::Trusted),
+                    _ => true,
+                };
+                if !sev_ok {
+                    continue;
+                }
+
+                if !fq.is_empty() {
+                    let hit = a.title.to_ascii_lowercase().contains(&fq)
+                        || a.message.to_ascii_lowercase().contains(&fq)
+                        || a.category.to_ascii_lowercase().contains(&fq)
+                        || a.display_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&fq)
+                        || a.user_id
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&fq)
+                        || a.world_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&fq)
+                        || a.location
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&fq)
+                        || a.note_preview
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&fq)
+                        || a.tags.iter().any(|t| t.to_ascii_lowercase().contains(&fq))
+                        || a.evidence.iter().any(|e| e.to_ascii_lowercase().contains(&fq));
+                    if !hit {
+                        continue;
+                    }
+                }
+
+                shown += 1;
+                let col = theme::sev_color(a.severity);
+                let bg = if a.acknowledged {
+                    BG_CARD
+                } else {
+                    theme::sev_bg(a.severity)
+                };
+                theme::highlighted_card_frame(col, bg).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    theme::split_header_row(
+                        ui,
+                        |ui| {
+                            theme::badge_pill(ui, a.severity.label(), col);
+                            theme::badge_pill(ui, &a.category, ACCENT_BLUE);
+                            ui.label(
+                                RichText::new(theme::truncate_ellipsis(&a.title, 48))
+                                    .size(11.8)
+                                    .strong()
+                                    .color(TEXT_MAIN),
+                            );
+                        },
+                        |ui| {
+                            if !a.acknowledged && ui.small_button("Ack").clicked() {
+                                engine.acknowledge_alert(&a.id);
+                            }
+                            if let Some(dn) = &a.display_name {
+                                if ui.small_button("Inspect").clicked() {
+                                    *modal = Some(PlayerModalTarget::open_basic(
+                                        a.user_id
+                                            .clone()
+                                            .unwrap_or_else(|| dn.to_ascii_lowercase()),
+                                        a.user_id.clone(),
+                                        dn.clone(),
+                                    ));
+                                }
+                                if ui.small_button("Trust").clicked() {
+                                    engine.trust_ignore_user(a.user_id.as_deref(), dn);
+                                }
+                            }
+                            ui.label(RichText::new(fmt_rel_ago(a.timestamp)).size(10.0).color(TEXT_DIM));
+                        },
+                    );
+                    ui.label(RichText::new(&a.message).size(11.0).color(TEXT_MUTED));
+                    if let Some(wn) = &a.world_name {
+                        ui.label(RichText::new(format!("World: {}", wn)).size(10.0).color(TEXT_DIM));
+                    }
+                    if !a.tags.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for tg in &a.tags {
+                                theme::badge_pill(ui, tg, SEV_WARNING);
+                            }
+                        });
+                    }
+                    if !a.evidence.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Evidence: {}", a.evidence.join(" | ")))
+                                .size(10.0)
+                                .color(TEXT_DIM),
+                        );
+                    }
+                    if let Some(np) = &a.note_preview {
+                        ui.label(RichText::new(format!("Note: {}", np)).size(10.5).color(ACCENT_CYAN));
+                    }
+                });
+                ui.add_space(3.0);
+            }
+            if shown == 0 {
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("No alerts matching this search or category filter.")
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
+                });
+            }
+        });
 }

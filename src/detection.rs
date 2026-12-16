@@ -774,15 +774,48 @@ pub fn match_watchlist_for_player(
             }
             match w.entity_type.as_str() {
                 "user" => {
-                    player
+                    let uid_hit = player
                         .user_id
                         .as_deref()
                         .map(|u| u.eq_ignore_ascii_case(target))
-                        .unwrap_or(false)
-                        || name_low == tlow
-                        || (!w.display_name.trim().is_empty()
-                            && name_low == w.display_name.trim().to_ascii_lowercase())
-                        || (tlow.len() >= 4 && name_low.contains(&tlow))
+                        .unwrap_or(false);
+                    let dlow = w.display_name.trim().to_ascii_lowercase();
+                    let exact_or_sub = name_low == tlow
+                        || (!dlow.is_empty() && name_low == dlow)
+                        || (tlow.len() >= 4 && !tlow.starts_with("usr_") && name_low.contains(&tlow));
+                    let alias_hit = w.branch_aliases().iter().any(|al| {
+                        let al_clean = al.trim();
+                        let al_low = al_clean.to_ascii_lowercase();
+                        !al_low.is_empty()
+                            && (name_low == al_low
+                                || player
+                                    .user_id
+                                    .as_deref()
+                                    .map(|u| u.eq_ignore_ascii_case(al_clean))
+                                    .unwrap_or(false)
+                                || (al_low.len() >= 4 && name_low.contains(&al_low))
+                                || are_name_variants(&player.display_name, al_clean).is_some())
+                    });
+                    let branch_hit = if w.is_ban_evader_branched() {
+                        let base_name = if !w.display_name.trim().is_empty() {
+                            w.display_name.trim()
+                        } else if !tlow.starts_with("usr_") {
+                            target
+                        } else {
+                            ""
+                        };
+                        if base_name.len() >= 3 {
+                            let sk_p = to_confusable_skeleton(&player.display_name);
+                            let sk_w = to_confusable_skeleton(base_name);
+                            (!sk_w.is_empty() && sk_w.len() >= 3 && sk_p == sk_w)
+                                || are_name_variants(&player.display_name, base_name).is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    uid_hit || exact_or_sub || alias_hit || branch_hit
                 }
                 "group" => player.groups.iter().any(|g| does_group_match_target(g, target)),
                 "avatar" => {

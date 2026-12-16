@@ -7,6 +7,7 @@ pub enum GlobalHotkeyAction {
     ToggleHudLock,      // Ctrl+Alt+L
     TriggerOcrScan,     // Ctrl+Alt+O
     StreamerPanic,      // Ctrl+Alt+P
+    ToggleF12ReportOverlay, // F12
 }
 
 #[cfg(windows)]
@@ -431,24 +432,26 @@ mod imp {
     }
 
     /// Lightweight read-only Windows global hotkey poller (zero hooks, zero DLL injection).
-    /// Rising-edge debounced for: Ctrl+Alt+H (HUDs), Ctrl+Alt+L (Lock), Ctrl+Alt+O (OCR), Ctrl+Alt+P (Panic).
+    /// Rising-edge debounced for: Ctrl+Alt+H (HUDs), Ctrl+Alt+L (Lock), Ctrl+Alt+O (OCR), Ctrl+Alt+P (Panic), and F12 (Radial Report).
     pub fn poll_global_hotkeys() -> Vec<super::GlobalHotkeyAction> {
         use super::GlobalHotkeyAction;
-        static PREV: OnceLock<Mutex<[bool; 4]>> = OnceLock::new();
-        let prev_lock = PREV.get_or_init(|| Mutex::new([false; 4]));
+        static PREV: OnceLock<Mutex<[bool; 5]>> = OnceLock::new();
+        let prev_lock = PREV.get_or_init(|| Mutex::new([false; 5]));
         let mut out = Vec::new();
         unsafe {
             let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
             let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;  // VK_MENU
             let combos = [
-                (0x48, GlobalHotkeyAction::ToggleCircularHuds), // H
-                (0x4C, GlobalHotkeyAction::ToggleHudLock),      // L
-                (0x4F, GlobalHotkeyAction::TriggerOcrScan),     // O
-                (0x50, GlobalHotkeyAction::StreamerPanic),      // P
+                (0x48, true, GlobalHotkeyAction::ToggleCircularHuds),     // H
+                (0x4C, true, GlobalHotkeyAction::ToggleHudLock),          // L
+                (0x4F, true, GlobalHotkeyAction::TriggerOcrScan),         // O
+                (0x50, true, GlobalHotkeyAction::StreamerPanic),          // P
+                (0x7B, false, GlobalHotkeyAction::ToggleF12ReportOverlay), // F12
             ];
             if let Ok(mut prev) = prev_lock.lock() {
-                for (i, (vk, act)) in combos.iter().enumerate() {
-                    let down = ctrl && alt && ((GetAsyncKeyState(*vk) as u16 & 0x8000) != 0);
+                for (i, (vk, need_ctrl_alt, act)) in combos.iter().enumerate() {
+                    let key_down = (GetAsyncKeyState(*vk) as u16 & 0x8000) != 0;
+                    let down = if *need_ctrl_alt { ctrl && alt && key_down } else { key_down && !ctrl && !alt };
                     if down && !prev[i] {
                         out.push(*act);
                     }
@@ -457,6 +460,132 @@ mod imp {
             }
         }
         out
+    }
+
+    pub fn capture_vrchat_window_png_bytes() -> Result<(Vec<u8>, u32, u32), String> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC,
+            DeleteObject as DeleteGdiObj, GetDC, GetDIBits, ReleaseDC, SelectObject,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+
+        struct WinFind {
+            pid: u32,
+            rect: Option<RECT>,
+        }
+        unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let st = &mut *(lparam as *mut WinFind);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == st.pid && IsWindowVisible(hwnd) != 0 {
+                let mut r: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut r) != 0 {
+                    let w = r.right - r.left;
+                    let h = r.bottom - r.top;
+                    if r.left > -20000 && r.top > -20000 && w >= 320 && h >= 200 {
+                        st.rect = Some(r);
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+
+        let ps = poll_vrchat_process();
+        let pid = ps.vrchat_pid.ok_or_else(|| "VRChat.exe is not running".to_string())?;
+        let mut wf = WinFind { pid, rect: None };
+        unsafe {
+            EnumWindows(Some(find_cb), &mut wf as *mut _ as isize);
+        }
+        let rect = wf
+            .rect
+            .ok_or_else(|| "No visible VRChat window found (minimized or hidden)".to_string())?;
+        let w = (rect.right - rect.left).clamp(1, 7680);
+        let h = (rect.bottom - rect.top).clamp(1, 4320);
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC(desktop) failed".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let hbm = CreateCompatibleBitmap(screen_dc, w, h);
+            if hbm.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err("CreateCompatibleBitmap failed".to_string());
+            }
+            let old = SelectObject(mem_dc, hbm);
+            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY);
+            if blt_ok == 0 {
+                SelectObject(mem_dc, old);
+                DeleteGdiObj(hbm);
+                DeleteDC(mem_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err("BitBlt VRChat capture failed".to_string());
+            }
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let got = GetDIBits(
+                mem_dc,
+                hbm,
+                0,
+                h as u32,
+                bgra.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            SelectObject(mem_dc, old);
+            DeleteGdiObj(hbm);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            if got == 0 {
+                return Err("GetDIBits failed".to_string());
+            }
+
+            // BGRA -> opaque RGBA
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            let raw_img = image::RgbaImage::from_raw(w as u32, h as u32, bgra)
+                .ok_or_else(|| "Failed to construct RGBA buffer".to_string())?;
+            let dyn_img = if w > 1280 {
+                let nh = ((h as f32) * (1280.0 / w as f32)).round().max(1.0) as u32;
+                image::DynamicImage::ImageRgba8(raw_img).resize(
+                    1280,
+                    nh,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                image::DynamicImage::ImageRgba8(raw_img)
+            };
+            let (out_w, out_h) = (dyn_img.width(), dyn_img.height());
+            let mut png_bytes = Vec::new();
+            let mut cur = std::io::Cursor::new(&mut png_bytes);
+            dyn_img
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .map_err(|e| format!("PNG encode failed: {}", e))?;
+            Ok((png_bytes, out_w, out_h))
+        }
     }
 }
 
@@ -496,11 +625,15 @@ mod imp {
     pub fn poll_global_hotkeys() -> Vec<GlobalHotkeyAction> {
         Vec::new()
     }
+    pub fn capture_vrchat_window_png_bytes() -> Result<(Vec<u8>, u32, u32), String> {
+        Err("VRChat window capture is only supported on Windows.".to_string())
+    }
 }
 
 pub use imp::{
-    dpapi_protect, dpapi_unprotect, kill_pid, list_tts_voices, play_alert_beep,
-    poll_global_hotkeys, poll_vrchat_process, set_self_below_normal, sync_hud_window_transparency,
+    capture_vrchat_window_png_bytes, dpapi_protect, dpapi_unprotect, kill_pid, list_tts_voices,
+    play_alert_beep, poll_global_hotkeys, poll_vrchat_process, set_self_below_normal,
+    sync_hud_window_transparency,
 };
 
 pub fn build_vrchat_launch_command(

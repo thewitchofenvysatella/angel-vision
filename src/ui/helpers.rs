@@ -1,10 +1,11 @@
 use crate::engine::{SentinelEngine, Snapshot};
 use crate::models::{
     decode_behavior_code, encode_behavior_code, AssociateLink, AutoShieldFlags,
-    CoInstanceCluster, CoInstanceLink, CustomTag, EntityTagRecord, InstanceHistoryRecord,
-    InstanceParticipantRecord, LastInstanceMemory, LivePlayer, MultiPlaceLink, MutualEntityRef,
-    NoteEntityType, PersistentNote, PlayerGroupSummary, ProfileChangeRecord, Severity,
-    SharedInstanceRecord, UserActivityProfile, UserBehaviorReportCode, WatchlistEntry,
+    CachedUserProfileDetail, CoInstanceCluster, CoInstanceLink, CustomTag, EntityTagRecord,
+    InstanceHistoryRecord, InstanceParticipantRecord, LastInstanceMemory, LivePlayer,
+    MultiPlaceLink, MutualEntityRef, NoteEntityType, PersistentNote, PlayerGroupSummary,
+    ProfileChangeRecord, Severity, SharedInstanceRecord, UserActivityProfile,
+    UserBehaviorReportCode, UserCommonAvatar, UserLastSeenDetail, WatchlistEntry,
     BEHAVIOR_CATALOG,
 };
 use crate::theme::{
@@ -164,15 +165,17 @@ pub fn trust_rank_color(rank: Option<&str>) -> Color32 {
     }
 }
 
-/// Caches decoded egui textures (logo + local PNG screenshots + optional cached icons).
+/// Caches decoded egui textures (logo + local PNG screenshots + remote VRChat profile thumbnails).
 pub struct TextureCache {
     textures: HashMap<String, Option<TextureHandle>>,
+    pending_http: HashMap<String, std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
 }
 
 impl Default for TextureCache {
     fn default() -> Self {
         Self {
             textures: HashMap::new(),
+            pending_http: HashMap::new(),
         }
     }
 }
@@ -185,6 +188,72 @@ impl TextureCache {
             self.textures.insert("__logo__".to_string(), tex);
         }
         self.textures.get("__logo__").and_then(|o| o.as_ref())
+    }
+
+    pub fn get_url_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        max_dim: usize,
+    ) -> Option<&TextureHandle> {
+        let u = url.trim();
+        if !u.starts_with("https://") && !u.starts_with("http://") {
+            return None;
+        }
+        let cache_key = format!("url:{}", u);
+        if self.textures.contains_key(&cache_key) {
+            return self.textures.get(&cache_key).and_then(|o| o.as_ref());
+        }
+        let mut finished: Option<Option<Vec<u8>>> = None;
+        if let Some(rx) = self.pending_http.get(&cache_key) {
+            match rx.try_recv() {
+                Ok(bytes_opt) => finished = Some(bytes_opt),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => finished = Some(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(bytes_opt) = finished {
+            self.pending_http.remove(&cache_key);
+            let tex = bytes_opt
+                .as_deref()
+                .and_then(|b| decode_bytes_to_texture(ctx, &cache_key, b, max_dim as u32));
+            self.textures.insert(cache_key.clone(), tex);
+            return self.textures.get(&cache_key).and_then(|o| o.as_ref());
+        }
+        if !self.pending_http.contains_key(&cache_key) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let req_url = u.to_string();
+            let ctx_bg = ctx.clone();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let tls = ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .build();
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .tls_config(tls)
+                    .timeout_global(Some(std::time::Duration::from_secs(12)))
+                    .http_status_as_error(false)
+                    .user_agent("AngelVision/0.2")
+                    .build()
+                    .into();
+                let fetched = agent.get(&req_url).call().ok().and_then(|resp| {
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let mut buf = Vec::new();
+                    let mut reader = resp.into_body().into_reader().take(6 * 1024 * 1024);
+                    if reader.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                        Some(buf)
+                    } else {
+                        None
+                    }
+                });
+                let _ = tx.send(fetched);
+                ctx_bg.request_repaint();
+            });
+            self.pending_http.insert(cache_key, rx);
+        }
+        None
     }
 
     pub fn get_file_thumbnail(
@@ -242,6 +311,9 @@ pub struct PlayerModalDossierCache {
     pub multi_place: Vec<MultiPlaceLink>,
     pub co_clusters: Vec<CoInstanceCluster>,
     pub shared_insts: Vec<SharedInstanceRecord>,
+    pub common_avatars: Vec<UserCommonAvatar>,
+    pub last_seen_detail: Option<UserLastSeenDetail>,
+    pub cached_profile: Option<CachedUserProfileDetail>,
 }
 
 pub fn mod_hl_tuple<'a>(
@@ -282,6 +354,7 @@ pub struct PlayerModalTarget {
     pub behavior_code_status: Option<String>,
     pub import_behavior_code: String,
     pub dossier_cache: Option<PlayerModalDossierCache>,
+    pub auto_enriched_uid: Option<String>,
 }
 
 impl PlayerModalTarget {
@@ -308,6 +381,7 @@ impl PlayerModalTarget {
             behavior_code_status: None,
             import_behavior_code: String::new(),
             dossier_cache: None,
+            auto_enriched_uid: None,
         }
     }
 
@@ -334,6 +408,7 @@ impl PlayerModalTarget {
             behavior_code_status: None,
             import_behavior_code: String::new(),
             dossier_cache: None,
+            auto_enriched_uid: None,
         }
     }
 }
@@ -996,6 +1071,8 @@ pub fn render_player_modal(
     streamer_mode: bool,
     snap: &Snapshot,
     engine: &SentinelEngine,
+    textures: &mut TextureCache,
+    overlay_state: &mut crate::ui::overlays::OverlayState,
 ) {
     let Some(mut modal) = modal_opt.take() else {
         return;
@@ -1071,9 +1148,34 @@ pub fn render_player_modal(
             multi_place: engine.get_multi_place_links(&modal.user_key, uid_eff.as_deref()),
             co_clusters: engine.get_co_instance_clusters(&modal.user_key, uid_eff.as_deref()),
             shared_insts: engine.list_user_shared_instances(&modal.user_key, uid_eff.as_deref()),
+            common_avatars: engine.get_user_common_avatars(
+                &modal.user_key,
+                uid_eff.as_deref(),
+                &modal.display_name,
+            ),
+            last_seen_detail: engine.get_user_last_seen_detail(
+                &modal.user_key,
+                uid_eff.as_deref(),
+                &modal.display_name,
+            ),
+            cached_profile: uid_eff
+                .as_deref()
+                .and_then(|u| engine.get_cached_profile_detail(u)),
         });
     }
+    if let Some(ref u) = uid_eff {
+        let needs_api = live_match.map(|p| !p.api_enriched).unwrap_or(true);
+        if needs_api
+            && snap.auth.status == crate::models::AuthStatus::Authenticated
+            && !snap.api_offline_mode
+            && modal.auto_enriched_uid.as_deref() != Some(u.as_str())
+        {
+            modal.auto_enriched_uid = Some(u.clone());
+            engine.enrich_player_now(u.clone(), modal.display_name.clone());
+        }
+    }
     let dc = modal.dossier_cache.as_ref().unwrap().clone();
+    let mut jump_to_player: Option<PlayerModalTarget> = None;
     let notes = &dc.notes;
     let tags = &dc.tags;
     let co_links = &dc.co_links;
@@ -1115,85 +1217,159 @@ pub fn render_player_modal(
         )
         .show(ctx, |ui| {
             ui.set_max_width(ui.available_width());
-            // Identity Header
+            // Identity Header (with Profile Photo, Pronouns, Trust Rank, Status & Bio)
+            let prof_thumb = live_match
+                .and_then(|p| p.thumbnail_url.as_deref())
+                .or_else(|| dc.cached_profile.as_ref().and_then(|c| c.thumbnail_url.as_deref()));
+            let prof_pronouns = live_match
+                .and_then(|p| p.pronouns.as_deref())
+                .or_else(|| {
+                    dc.cached_profile
+                        .as_ref()
+                        .map(|c| c.pronouns.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let prof_trust = live_match
+                .and_then(|p| p.trust_rank.as_deref())
+                .or_else(|| dc.cached_profile.as_ref().and_then(|c| c.trust_rank.as_deref()));
+            let prof_status = live_match
+                .and_then(|p| p.status_description.as_deref())
+                .or_else(|| {
+                    dc.cached_profile
+                        .as_ref()
+                        .map(|c| c.status_description.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let prof_bio = live_match
+                .and_then(|p| p.bio.as_deref())
+                .or_else(|| {
+                    dc.cached_profile
+                        .as_ref()
+                        .map(|c| c.bio.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let prof_platform = live_match
+                .and_then(|p| p.last_platform.as_deref())
+                .or_else(|| dc.cached_profile.as_ref().and_then(|c| c.last_platform.as_deref()));
+            let prof_vrc_plus = live_match.map(|p| p.is_vrc_plus).unwrap_or(false)
+                || dc.cached_profile.as_ref().map(|c| c.is_vrc_plus).unwrap_or(false);
+            let prof_age_verified = live_match.map(|p| p.age_verified).unwrap_or(false)
+                || dc.cached_profile.as_ref().map(|c| c.age_verified).unwrap_or(false);
+
             theme::card_frame().show(ui, |ui| {
                 let header_hl = mod_hl_tuple(snap, uid_eff.as_deref(), Some(&modal.user_key), &modal.display_name);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some((badge, hl_col, detail)) = header_hl {
-                        theme::highlighted_card_frame(hl_col, Color32::from_rgba_unmultiplied(hl_col.r(), hl_col.g(), hl_col.b(), 34))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(mask_str(&modal.display_name, streamer_mode))
-                                            .size(14.5)
-                                            .strong()
-                                            .color(hl_col),
-                                    );
-                                    theme::badge_pill(ui, badge, hl_col);
-                                });
-                            })
-                            .response
-                            .on_hover_text(detail);
+                ui.horizontal(|ui| {
+                    // Left 68x68 Rounded VRChat Profile Picture (or obsidian monogram fallback)
+                    let tex_handle = prof_thumb.and_then(|u| textures.get_url_thumbnail(ctx, u, 160).cloned());
+                    if let Some(tex) = tex_handle {
+                        ui.add(
+                            egui::Image::new((tex.id(), egui::vec2(68.0, 68.0)))
+                                .rounding(10.0),
+                        );
                     } else {
-                        ui.label(
-                            RichText::new(mask_str(&modal.display_name, streamer_mode))
-                                .size(14.5)
-                                .strong()
-                                .color(TEXT_MAIN),
+                        let initial: String = modal
+                            .display_name
+                            .chars()
+                            .find(|c| c.is_alphanumeric())
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(68.0, 68.0), egui::Sense::hover());
+                        let p = ui.painter_at(r);
+                        p.rect_filled(r, 10.0, Color32::from_rgb(16, 22, 34));
+                        p.rect_stroke(r, 10.0, egui::Stroke::new(1.0_f32, ACCENT_CYAN));
+                        p.text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            initial,
+                            egui::FontId::proportional(24.0),
+                            ACCENT_CYAN,
                         );
                     }
-                    if let Some(p) = live_match {
-                        if let Some(tr) = &p.trust_rank {
-                            theme::badge_pill(ui, tr, trust_rank_color(Some(tr)));
-                        }
-                        if let Some(age) = p.account_age_days {
-                            theme::badge_pill(ui, &format!("{}d old", age), TEXT_MUTED);
-                        }
-                        if p.is_friend {
-                            theme::badge_pill(ui, "Friend", SEV_TRUSTED);
-                        }
-                        if p.is_vrc_plus {
-                            theme::badge_pill(ui, "VRC+", ACCENT_PURPLE);
-                        }
-                        if p.age_verified {
-                            theme::badge_pill(ui, "18+ Verified", ACCENT_CYAN);
-                        }
-                        if p.trusted_ignored {
-                            theme::badge_pill(ui, "Trusted/Muted", SEV_TRUSTED);
-                        }
-                        if !p.trusted_ignored && p.bot_risk_score >= 45 {
-                            let bcol = if p.bot_risk_score >= 75 {
-                                crate::theme::SEV_CRITICAL
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some((badge, hl_col, detail)) = header_hl {
+                                theme::highlighted_card_frame(
+                                    hl_col,
+                                    Color32::from_rgba_unmultiplied(hl_col.r(), hl_col.g(), hl_col.b(), 34),
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(mask_str(&modal.display_name, streamer_mode))
+                                                .size(14.5)
+                                                .strong()
+                                                .color(hl_col),
+                                        );
+                                        theme::badge_pill(ui, badge, hl_col);
+                                    });
+                                })
+                                .response
+                                .on_hover_text(detail);
                             } else {
-                                SEV_HIGH
-                            };
-                            theme::badge_pill(ui, &format!("BOT SCORE {}", p.bot_risk_score), bcol);
+                                ui.label(
+                                    RichText::new(mask_str(&modal.display_name, streamer_mode))
+                                        .size(14.5)
+                                        .strong()
+                                        .color(TEXT_MAIN),
+                                );
+                            }
+                            if let Some(tr) = prof_trust {
+                                theme::badge_pill(ui, tr, trust_rank_color(Some(tr)));
+                            }
+                            if let Some(pn) = prof_pronouns.filter(|s| !s.trim().is_empty()) {
+                                theme::badge_pill(ui, &format!("Pronouns: {}", pn.trim()), ACCENT_CYAN);
+                            }
+                            if let Some(p) = live_match {
+                                if let Some(age) = p.account_age_days {
+                                    theme::badge_pill(ui, &format!("{}d old", age), TEXT_MUTED);
+                                }
+                                if p.is_friend {
+                                    theme::badge_pill(ui, "Friend", SEV_TRUSTED);
+                                }
+                            }
+                            if let Some(plat) = prof_platform.filter(|s| !s.trim().is_empty()) {
+                                theme::badge_pill(ui, plat, ACCENT_BLUE);
+                            }
+                            if prof_vrc_plus {
+                                theme::badge_pill(ui, "VRC+", ACCENT_PURPLE);
+                            }
+                            if prof_age_verified {
+                                theme::badge_pill(ui, "18+ Verified", ACCENT_CYAN);
+                            }
+                            if let Some(p) = live_match {
+                                if p.trusted_ignored {
+                                    theme::badge_pill(ui, "Trusted/Muted", SEV_TRUSTED);
+                                }
+                                if !p.trusted_ignored && p.bot_risk_score >= 45 {
+                                    let bcol = if p.bot_risk_score >= 75 {
+                                        crate::theme::SEV_CRITICAL
+                                    } else {
+                                        SEV_HIGH
+                                    };
+                                    theme::badge_pill(ui, &format!("BOT SCORE {}", p.bot_risk_score), bcol);
+                                }
+                            }
+                        });
+                        if let Some(uid) = &uid_eff {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(mask_str(uid, streamer_mode)).size(11.0).color(TEXT_DIM));
+                                if ui.small_button("Copy ID").clicked() {
+                                    ui.ctx().copy_text(uid.clone());
+                                }
+                                if ui.small_button("Open VRC Web Profile").clicked() {
+                                    crate::win32::open_external_url(&format!("https://vrchat.com/home/user/{}", uid));
+                                }
+                            });
                         }
-                    }
-                });
-                if let Some(uid) = &uid_eff {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(mask_str(uid, streamer_mode)).size(11.0).color(TEXT_DIM));
-                        if ui.small_button("Copy ID").clicked() {
-                            ui.ctx().copy_text(uid.clone());
+                        if let Some(sd) = prof_status.filter(|s| !s.trim().is_empty()) {
+                            ui.label(RichText::new(format!("Status: {}", sd)).size(11.2).color(ACCENT_CYAN));
                         }
-                        if ui.small_button("Open VRC Web Profile").clicked() {
-                            crate::win32::open_external_url(&format!("https://vrchat.com/home/user/{}", uid));
+                        if let Some(b) = prof_bio.filter(|s| !s.trim().is_empty()) {
+                            ui.label(RichText::new(b).size(10.8).color(TEXT_MUTED));
                         }
                     });
-                }
-                if let Some(p) = live_match {
-                    if let Some(sd) = &p.status_description {
-                        if !sd.trim().is_empty() {
-                            ui.label(RichText::new(format!("Status: {}", sd)).size(11.5).color(ACCENT_CYAN));
-                        }
-                    }
-                    if let Some(bio) = &p.bio {
-                        if !bio.trim().is_empty() {
-                            ui.label(RichText::new(bio).size(11.0).color(TEXT_MUTED));
-                        }
-                    }
-                }
+                });
                 ui.add_space(4.0);
                 render_entity_tag_chips(
                     ui,
@@ -1247,6 +1423,13 @@ pub fn render_player_modal(
                             modal.display_name.clone(),
                         );
                     }
+                }
+                if ui.button("📋 F12 Report").clicked() {
+                    overlay_state.f12_preselect_user =
+                        Some((uid_eff.clone(), modal.display_name.clone()));
+                    overlay_state.show_f12_report_overlay = true;
+                }
+                if let Some(u) = &uid_eff {
                     if let Some(p) = live_match {
                         if let Some(av) = &p.current_avatar_name {
                             let av_watched = is_avatar_watched(snap, p.current_avatar_id.as_deref(), av);
@@ -1374,6 +1557,167 @@ pub fn render_player_modal(
 
             egui::ScrollArea::vertical().show(ui, |ui| match modal.modal_tab {
                 0 => {
+                    // Upfront Immediate Dossier Snapshot: Where Last Seen + Who With, Groups, & Commonly Used Avatars
+                    theme::highlighted_card_frame(ACCENT_CYAN, BG_CARD_ALT).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Immediate Dossier Snapshot (Last Seen, Groups & Common Avatars)")
+                                .size(11.5)
+                                .strong()
+                                .color(ACCENT_CYAN),
+                        );
+                        ui.add_space(3.0);
+
+                        // 1. Where Last Seen & Who With
+                        if let Some(ref ls) = dc.last_seen_detail {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::badge_pill(ui, "LAST SEEN", ACCENT_BLUE);
+                                let world_disp = ls
+                                    .world_name
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("Unknown World");
+                                ui.label(
+                                    RichText::new(mask_str(world_disp, streamer_mode))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_MAIN),
+                                );
+                                if ls.last_seen_ms > 0 {
+                                    theme::badge_pill(ui, &fmt_rel_ago(ls.last_seen_ms), ACCENT_CYAN);
+                                    ui.label(RichText::new(fmt_ts(ls.last_seen_ms)).size(10.0).color(TEXT_DIM));
+                                }
+                                theme::badge_pill(
+                                    ui,
+                                    &format!("{} encounters · {}m", ls.encounter_count, (ls.total_seconds / 60).max(1)),
+                                    TEXT_MUTED,
+                                );
+                            });
+                            if !ls.co_players.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Seen with ({}):", ls.co_players.len()))
+                                            .size(10.2)
+                                            .color(TEXT_DIM),
+                                    );
+                                    for (co_uid, co_name, co_avi) in ls.co_players.iter().take(12) {
+                                        let mut btn = ui.small_button(mask_str(co_name, streamer_mode));
+                                        if let Some(av) = co_avi {
+                                            btn = btn.on_hover_text(format!("Wearing avatar: {}", av));
+                                        }
+                                        if btn.clicked() {
+                                            let key = co_uid
+                                                .clone()
+                                                .unwrap_or_else(|| co_name.to_ascii_lowercase());
+                                            jump_to_player = Some(PlayerModalTarget::open_basic(
+                                                key,
+                                                co_uid.clone(),
+                                                co_name.clone(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        } else if let Some(p) = live_match {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::badge_pill(ui, "IN CURRENT LOBBY", SEV_TRUSTED);
+                                let wn = snap.instance.world_name.as_deref().unwrap_or("Active Instance");
+                                ui.label(RichText::new(mask_str(wn, streamer_mode)).strong().color(TEXT_MAIN));
+                                let _ = p;
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new("Last seen location: No local instance encounter recorded yet.")
+                                    .size(10.2)
+                                    .color(TEXT_DIM),
+                            );
+                        }
+
+                        ui.separator();
+
+                        // 2. Groups They Are In (compact upfront badges)
+                        ui.horizontal_wrapped(|ui| {
+                            theme::badge_pill(ui, &format!("GROUPS ({})", groups.len()), ACCENT_PURPLE);
+                            if groups.is_empty() {
+                                ui.label(
+                                    RichText::new(if uid_eff.is_some() {
+                                        "No cached groups yet (auto-fetching if signed in, or click Refresh API Profile)."
+                                    } else {
+                                        "User ID unavailable for group lookup."
+                                    })
+                                    .size(10.0)
+                                    .color(TEXT_DIM),
+                                );
+                            } else {
+                                for g in groups.iter().take(14) {
+                                    let lbl = match g.short_code.as_deref().filter(|s| !s.trim().is_empty()) {
+                                        Some(sc) => format!("{} [{}]", g.name, sc.trim()),
+                                        None => g.name.clone(),
+                                    };
+                                    theme::badge_pill(ui, &theme::truncate_ellipsis(&lbl, 26), ACCENT_BLUE);
+                                }
+                                if groups.len() > 14 {
+                                    ui.label(
+                                        RichText::new(format!("+{} more in Groups tab", groups.len() - 14))
+                                            .size(10.0)
+                                            .color(TEXT_DIM),
+                                    );
+                                }
+                            }
+                        });
+
+                        ui.separator();
+
+                        // 3. Commonly Used Avatars + Current Worn Avatar
+                        ui.horizontal_wrapped(|ui| {
+                            theme::badge_pill(
+                                ui,
+                                &format!("COMMON AVATARS ({})", dc.common_avatars.len()),
+                                ACCENT_PURPLE,
+                            );
+                            if let Some(p) = live_match {
+                                if let Some(cur_av) = &p.current_avatar_name {
+                                    theme::badge_pill(ui, &format!("Wearing now: {}", cur_av), ACCENT_CYAN);
+                                }
+                            }
+                        });
+                        if dc.common_avatars.is_empty() {
+                            ui.label(
+                                RichText::new("No prior avatar history logged for this user yet.")
+                                    .size(10.0)
+                                    .color(TEXT_DIM),
+                            );
+                        } else {
+                            for av in dc.common_avatars.iter().take(6) {
+                                ui.horizontal_wrapped(|ui| {
+                                    theme::badge_pill(ui, &format!("{}x", av.wear_count), ACCENT_PURPLE);
+                                    ui.label(RichText::new(&av.avatar_name).size(10.8).strong().color(TEXT_MAIN));
+                                    if let Some(auth) = &av.author_name {
+                                        ui.label(RichText::new(format!("by {}", auth)).size(10.0).color(TEXT_DIM));
+                                    }
+                                    ui.label(RichText::new(fmt_rel_ago(av.last_seen_ms)).size(9.8).color(TEXT_DIM));
+                                    let watched = is_avatar_watched(snap, av.avatar_id.as_deref(), &av.avatar_name);
+                                    if theme::pill_toggle_button(
+                                        ui,
+                                        if watched { "Watching" } else { "+ Watch" },
+                                        watched,
+                                        ACCENT_PURPLE,
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_watch_avatar(
+                                            engine,
+                                            snap,
+                                            av.avatar_id.as_deref(),
+                                            &av.avatar_name,
+                                            av.author_name.as_deref(),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
+
                     // Factual Flags, AI Reports & Multi-Account Pattern Analysis
                     if let Some(p) = live_match {
                         if let Some(ref rep) = p.avatar_ai_report {
@@ -2252,7 +2596,9 @@ pub fn render_player_modal(
             });
         });
 
-    if keep_open {
+    if let Some(next_modal) = jump_to_player {
+        *modal_opt = Some(next_modal);
+    } else if keep_open {
         *modal_opt = Some(modal);
     }
 }

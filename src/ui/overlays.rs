@@ -53,6 +53,8 @@ pub struct OverlayState {
     pub show_audio_keywords_hud: bool,
     pub show_lang_mod_queue_hud: bool,
     pub show_instance_mod_hud: bool,
+    pub show_f12_report_overlay: bool,
+    pub f12_preselect_user: Option<(Option<String>, String)>,
     pub kw_hud_multi_strike_only: bool,
     pub kw_hud_search: String,
     pub audio_hud_search: String,
@@ -89,6 +91,8 @@ impl Default for OverlayState {
             show_audio_keywords_hud: false,
             show_lang_mod_queue_hud: false,
             show_instance_mod_hud: false,
+            show_f12_report_overlay: false,
+            f12_preselect_user: None,
             kw_hud_multi_strike_only: false,
             kw_hud_search: String::new(),
             audio_hud_search: String::new(),
@@ -402,7 +406,7 @@ fn hud_advance_frame_seq(root_ctx: &egui::Context) -> u64 {
     })
 }
 
-fn hud_prepare_viewport(
+pub(crate) fn hud_prepare_viewport(
     root_ctx: &egui::Context,
     vp_id: ViewportId,
     mut builder: ViewportBuilder,
@@ -450,7 +454,7 @@ fn hud_prepare_viewport(
     (builder, snap_pos)
 }
 
-fn hud_begin_frame(ui_ctx: &egui::Context, snap_pos: Option<egui::Pos2>) {
+pub(crate) fn hud_begin_frame(ui_ctx: &egui::Context, snap_pos: Option<egui::Pos2>) {
     crate::theme::ensure_black_theme(ui_ctx);
     if let Some(p) = snap_pos {
         ui_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
@@ -485,7 +489,7 @@ fn hud_handle_drag_response(resp: &egui::Response, ui_ctx: &egui::Context) {
     }
 }
 
-fn hud_finish_frame(
+pub(crate) fn hud_finish_frame(
     root_ctx: &egui::Context,
     ui_ctx: &egui::Context,
     vp_id: ViewportId,
@@ -539,7 +543,7 @@ fn hud_drag_grip_ex(ui: &mut Ui, ui_ctx: &egui::Context, allow_drag: bool, compa
     grip.on_hover_text("Drag to reposition HUD anywhere");
 }
 
-fn hud_drag_grip(ui: &mut Ui, ui_ctx: &egui::Context, allow_drag: bool) {
+pub(crate) fn hud_drag_grip(ui: &mut Ui, ui_ctx: &egui::Context, allow_drag: bool) {
     hud_drag_grip_ex(ui, ui_ctx, allow_drag, false);
 }
 
@@ -2557,6 +2561,13 @@ fn render_lang_mod_queue_hud(
                         .clicked()
                     {
                         engine.test_voicemod_hotkey_now(None);
+                    }
+                    if ui
+                        .small_button("📋 F12 Report")
+                        .on_hover_text("Open F12 Radial Moderation Report Menu")
+                        .clicked()
+                    {
+                        state.show_f12_report_overlay = true;
                     }
                     if pending_cnt > 0 && ui.small_button("Ack All Pending").clicked() {
                         let ids: Vec<String> = snap

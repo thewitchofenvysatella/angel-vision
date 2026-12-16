@@ -14,8 +14,8 @@ use crate::models::{
     compute_priority_score, resolve_mod_action_style, build_user_mod_highlights, AiIntelReport, AlertRecord, AnalyticsBundle, AppSettings,
     AudioDeviceItem, AuthSessionState, AuthStatus, AutoModRule, AutoShieldFlags,
     AvatarHistoryRecord,
-    ChatMessageRecord, CoInstanceCluster, CoInstanceLink, CrashSnapshot, CustomTag,
-    DeviceLoginInfo, EncounterRecord, EntityTagRecord, FlagReason, FriendLogEntry,
+    CachedUserProfileDetail, ChatMessageRecord, CoInstanceCluster, CoInstanceLink, CrashSnapshot, CustomTag,
+    DeviceLoginInfo, EncounterRecord, EntityTagRecord, FieldModReport, FlagReason, FriendLogEntry,
     GroupAuditEntry, GroupBanEntry, GroupInstanceItem, GroupJoinRequestItem, GroupMemberScanRow,
     ImportSummary,
     InstanceActionLog, InstanceGroupDigest, InstanceGroupMemberSummary, InstanceHistoryRecord,
@@ -25,8 +25,8 @@ use crate::models::{
     ParsedTelemetry, PendingReconnect, PerfTelemetrySnapshot, PersistentNote, PlayerDetailProfile,
     PlayerGroupSummary,
     ProcessStatus, ProfileChangeRecord, ResourceLoadEvent, ScreenshotEntry, Severity,
-    SharedInstanceRecord, SleeperBotCluster, SocialFeedEntry, SuggestedBanEntry,
-    UserActivityProfile, UserModHighlight,
+    SharedInstanceRecord, SleeperBotCluster, SocialFeedEntry, SpeakerSuspectTally, SpeakerTraceIncident, SuggestedBanEntry,
+    UserActivityProfile, UserCommonAvatar, UserLastSeenDetail, UserModHighlight,
     UserShieldOverride, VrcAvatarModeration, VrcBlockedGroup, VrcCalendarEvent, VrcConfigSettings,
     VrcFavoriteItem, VrcFriend, VrcGroupInvite, VrcInviteMessage, VrcModerationReport,
     VrcNotificationItem, VrcOwnAvatarItem, VrcPlayerModeration, VrcPrintItem, VrcServerStatus,
@@ -178,6 +178,10 @@ pub struct Snapshot {
     pub keyword_mod_hits: Vec<KeywordModerationHit>,
     pub last_sfx_hotkey_event: Option<(i64, String, String)>,
     pub user_mod_highlights: HashMap<String, UserModHighlight>,
+    pub field_mod_reports: Vec<FieldModReport>,
+    pub speaker_trace_incidents: Vec<SpeakerTraceIncident>,
+    pub speaker_suspect_tallies: Vec<SpeakerSuspectTally>,
+    pub watchlist_ai_investigation: Option<AiIntelReport>,
     // VRChat API Safety / Rate-Limit Telemetry
     pub api_offline_mode: bool,
     pub api_cooldown_secs: u64,
@@ -358,9 +362,20 @@ enum BgCmd {
         user_id: Option<String>,
         display_name: String,
     },
+    RunSpeakerTraceCapture {
+        matched_keywords: Vec<String>,
+        snippet: String,
+        world_name: Option<String>,
+        location: Option<String>,
+        lobby_names: Vec<String>,
+    },
+    RunWatchlistNameInvestigation {
+        username: String,
+    },
 }
 
 struct EngineCore {
+    app_data_dir: PathBuf,
     db: Database,
     watcher: LogWatcher,
     settings: AppSettings,
@@ -492,6 +507,10 @@ struct EngineCore {
     cached_instance_actions: Vec<InstanceActionLog>,
     cached_all_mod_actions: Vec<InstanceActionLog>,
     cached_mod_highlights: HashMap<String, UserModHighlight>,
+    cached_field_mod_reports: Vec<FieldModReport>,
+    cached_speaker_incidents: Vec<SpeakerTraceIncident>,
+    cached_speaker_suspects: Vec<SpeakerSuspectTally>,
+    watchlist_ai_investigation: Option<AiIntelReport>,
     last_sfx_hotkey_event: Option<(i64, String, String)>,
     isolated_test_mode: bool,
     keyword_mod_hits: VecDeque<KeywordModerationHit>,
@@ -4852,11 +4871,35 @@ impl EngineCore {
                     .unwrap_or(false)
                     || eff_key.as_deref() == Some("local_self");
                 if !is_self_protected {
-                    let _ = self.maybe_trigger_rule_sfx_hotkey(
+                    if self.maybe_trigger_rule_sfx_hotkey(
                         None,
                         true,
                         &format!("Blocked keyword / moderation match ({})", all_matched_terms.join(", ")),
-                    );
+                    ) {
+                        sfx_fired_for_chat = true;
+                    }
+                }
+            }
+
+            if self.settings.voice_break_ai_screenshot_enabled
+                && source_code != "mic_voice"
+                && (source_code == "speaker_audio" || sfx_fired_for_chat)
+                && !self.dispatcher.should_throttle("speaker_trace_ai", 6)
+            {
+                if let Some(tx) = bg_tx {
+                    let lobby_names: Vec<String> = self
+                        .players
+                        .values()
+                        .filter(|p| !p.is_local_player)
+                        .map(|p| p.display_name.clone())
+                        .collect();
+                    let _ = tx.send(BgCmd::RunSpeakerTraceCapture {
+                        matched_keywords: all_matched_terms.clone(),
+                        snippet: snippet.clone(),
+                        world_name: self.instance.world_name.clone(),
+                        location: self.instance.location.clone(),
+                        lobby_names,
+                    });
                 }
             }
 
@@ -5517,6 +5560,11 @@ impl EngineCore {
             let mut rev_mods = mod_logs;
             rev_mods.reverse();
             self.cached_all_mod_actions = rev_mods;
+            self.cached_field_mod_reports = self.db.list_field_mod_reports(300);
+            self.cached_speaker_incidents = self.db.list_speaker_trace_incidents(120);
+            let cur_players: Vec<LivePlayer> = self.players.values().cloned().collect();
+            self.cached_speaker_suspects =
+                compute_speaker_suspect_tallies(&self.cached_speaker_incidents, &cur_players);
             self.cached_stats = self.db.stats();
             self.db_cache_dirty = false;
             self.last_db_cache_ms = now;
@@ -5625,6 +5673,10 @@ impl EngineCore {
             keyword_mod_hits: self.keyword_mod_hits.iter().cloned().collect(),
             last_sfx_hotkey_event: self.last_sfx_hotkey_event.clone(),
             user_mod_highlights: self.cached_mod_highlights.clone(),
+            field_mod_reports: self.cached_field_mod_reports.clone(),
+            speaker_trace_incidents: self.cached_speaker_incidents.clone(),
+            speaker_suspect_tallies: self.cached_speaker_suspects.clone(),
+            watchlist_ai_investigation: self.watchlist_ai_investigation.clone(),
             api_offline_mode: self.settings.api_offline_mode,
             api_cooldown_secs: 0,
             api_req_per_min: 0,
@@ -5658,6 +5710,11 @@ impl SentinelEngine {
         override_log_dir: Option<PathBuf>,
         auto_import_legacy: bool,
     ) -> Result<Self, String> {
+        let app_data_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut db = Database::open(&db_path).map_err(|e| format!("Failed to open SQLite: {}", e))?;
         let mut settings = db.get_settings();
         if let Some(dir) = &override_log_dir {
@@ -5771,6 +5828,7 @@ impl SentinelEngine {
         };
 
         let core = Arc::new(Mutex::new(EngineCore {
+            app_data_dir,
             db,
             watcher: LogWatcher::new(log_dir),
             settings,
@@ -5901,6 +5959,10 @@ impl SentinelEngine {
             cached_instance_actions: Vec::new(),
             cached_all_mod_actions: Vec::new(),
             cached_mod_highlights: HashMap::new(),
+            cached_field_mod_reports: Vec::new(),
+            cached_speaker_incidents: Vec::new(),
+            cached_speaker_suspects: Vec::new(),
+            watchlist_ai_investigation: None,
             last_sfx_hotkey_event: None,
             isolated_test_mode: !auto_import_legacy,
             keyword_mod_hits: VecDeque::new(),
@@ -7823,6 +7885,306 @@ impl SentinelEngine {
                                     Some(format!("Sent '{}' to Discord Webhook!", title));
                             }
                         }
+                        BgCmd::RunSpeakerTraceCapture {
+                            matched_keywords,
+                            snippet,
+                            world_name,
+                            location,
+                            lobby_names,
+                        } => {
+                            let (settings, api_key, captures_dir) = {
+                                let c = core.lock().unwrap();
+                                let enc = c.db.get_secret("ai_api_key");
+                                let raw_key = enc
+                                    .as_deref()
+                                    .and_then(|s| win32::dpapi_unprotect(s))
+                                    .and_then(|b| String::from_utf8(b).ok())
+                                    .or(enc)
+                                    .unwrap_or_default();
+                                (
+                                    c.settings.clone(),
+                                    raw_key,
+                                    c.app_data_dir.join("speaker_captures"),
+                                )
+                            };
+                            let now_ms = EngineCore::now_ms();
+                            let cap_res = win32::capture_vrchat_window_png_bytes();
+                            let mut screenshot_path: Option<String> = None;
+                            let mut identified_names: Vec<String> = Vec::new();
+                            let mut talking_cue_names: Vec<String> = Vec::new();
+                            let ai_summary: String;
+                            let mut provider = settings.ai_provider.clone();
+                            let mut err_msg: Option<String> = None;
+
+                            match cap_res {
+                                Ok((png_bytes, w, h)) => {
+                                    let _ = std::fs::create_dir_all(&captures_dir);
+                                    let file_path = captures_dir.join(format!("trace_{}.png", now_ms));
+                                    if std::fs::write(&file_path, &png_bytes).is_ok() {
+                                        screenshot_path = Some(file_path.display().to_string());
+                                    }
+                                    let has_endpoint = settings.ai_provider == "custom_openai"
+                                        && !settings.ai_custom_endpoint.trim().is_empty();
+                                    if !api_key.trim().is_empty() || has_endpoint {
+                                        match ai_intel::analyze_vrchat_screenshot_nametags(
+                                            &settings,
+                                            &api_key,
+                                            &png_bytes,
+                                            &lobby_names,
+                                            &matched_keywords,
+                                            &snippet,
+                                        ) {
+                                            Ok((names, talking, summary, model_used)) => {
+                                                identified_names = names;
+                                                talking_cue_names = talking;
+                                                ai_summary = summary;
+                                                provider = model_used;
+                                            }
+                                            Err(e) => {
+                                                ai_summary = format!(
+                                                    "Captured {}x{} VRChat frame, AI vision scan failed: {}",
+                                                    w, h, e
+                                                );
+                                                err_msg = Some(e);
+                                            }
+                                        }
+                                    } else {
+                                        ai_summary = format!(
+                                            "Captured {}x{} VRChat frame (configure Gemini or Custom OpenAI key in Settings to extract nametags).",
+                                            w, h
+                                        );
+                                        err_msg = Some("AI API key / endpoint not configured".to_string());
+                                    }
+                                }
+                                Err(e) => {
+                                    ai_summary = format!("VRChat window capture unavailable: {}", e);
+                                    err_msg = Some(e);
+                                }
+                            }
+
+                            let inc = SpeakerTraceIncident {
+                                id: Uuid::new_v4().to_string(),
+                                timestamp: now_ms,
+                                matched_keywords: matched_keywords.clone(),
+                                snippet: snippet.clone(),
+                                screenshot_path,
+                                identified_names: identified_names.clone(),
+                                talking_cue_names: talking_cue_names.clone(),
+                                ai_summary: ai_summary.clone(),
+                                provider,
+                                error: err_msg.clone(),
+                                world_name: world_name.clone(),
+                                location: location.clone(),
+                            };
+
+                            let mut c = core.lock().unwrap();
+                            let _ = c.db.insert_speaker_trace_incident(&inc);
+                            c.cached_speaker_incidents = c.db.list_speaker_trace_incidents(120);
+                            let cur_players: Vec<LivePlayer> = c.players.values().cloned().collect();
+                            c.cached_speaker_suspects =
+                                compute_speaker_suspect_tallies(&c.cached_speaker_incidents, &cur_players);
+                            c.db_cache_dirty = true;
+
+                            if !identified_names.is_empty() {
+                                let top_hint = c
+                                    .cached_speaker_suspects
+                                    .first()
+                                    .map(|t| {
+                                        format!(
+                                            "Top narrowed suspect: {} ({}x hits, {}x mic icon)",
+                                            t.display_name, t.hit_count, t.talking_badge_hits
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                c.status_message = Some(format!(
+                                    "AI Speaker Trace spotted {}: {} | {}",
+                                    identified_names.len(),
+                                    identified_names.join(", "),
+                                    top_hint
+                                ));
+                                let top_count = c
+                                    .cached_speaker_suspects
+                                    .first()
+                                    .map(|t| t.hit_count)
+                                    .unwrap_or(0);
+                                let sev = if !talking_cue_names.is_empty() || top_count >= 2 {
+                                    Severity::High
+                                } else {
+                                    Severity::Warning
+                                };
+                                let top_uid = c
+                                    .cached_speaker_suspects
+                                    .first()
+                                    .and_then(|s| s.user_id.clone());
+                                let top_dn = c
+                                    .cached_speaker_suspects
+                                    .first()
+                                    .map(|s| s.display_name.clone());
+                                c.emit_alert(
+                                    AlertRecord {
+                                        id: Uuid::new_v4().to_string(),
+                                        timestamp: now_ms,
+                                        category: "moderation".to_string(),
+                                        severity: sev,
+                                        priority: if sev == Severity::High { 1 } else { 2 },
+                                        priority_score: compute_priority_score(1, sev, 5),
+                                        title: format!(
+                                            "AI Speaker Trace: {} nametag(s) near [{}]",
+                                            identified_names.len(),
+                                            matched_keywords.join(", ")
+                                        ),
+                                        message: if top_hint.is_empty() {
+                                            ai_summary
+                                        } else {
+                                            format!("{}\n{}", top_hint, ai_summary)
+                                        },
+                                        user_id: top_uid,
+                                        display_name: top_dn,
+                                        world_name,
+                                        location,
+                                        note_preview: Some(format!("Heard: \"{}\"", snippet)),
+                                        tags: vec!["SpeakerTrace".to_string(), "AI".to_string()],
+                                        evidence: identified_names,
+                                        acknowledged: false,
+                                    },
+                                    false,
+                                    None,
+                                    None,
+                                );
+                            } else if let Some(e) = err_msg {
+                                c.status_message = Some(format!("AI Speaker Trace: {}", e));
+                            } else {
+                                c.status_message = Some(
+                                    "AI Speaker Trace captured frame (no visible nametags recognized)."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        BgCmd::RunWatchlistNameInvestigation { username } => {
+                            let dn = username.trim().to_string();
+                            if dn.is_empty() {
+                                continue;
+                            }
+                            let (settings, api_key, local_variants) = {
+                                let mut c = core.lock().unwrap();
+                                c.ai_busy_status =
+                                    Some(format!("Investigating variants/occurrences for \"{}\"...", dn));
+                                let enc = c.db.get_secret("ai_api_key");
+                                let raw_key = enc
+                                    .as_deref()
+                                    .and_then(|s| win32::dpapi_unprotect(s))
+                                    .and_then(|b| String::from_utf8(b).ok())
+                                    .or(enc)
+                                    .unwrap_or_default();
+                                let mut locals: Vec<String> = Vec::new();
+                                let mut seen_local: HashSet<String> = HashSet::new();
+                                let stem = to_leet_skeleton(&dn);
+                                for enc_row in c.db.search_encounters("", 600) {
+                                    let is_match = enc_row.display_name.eq_ignore_ascii_case(&dn)
+                                        || detection::are_name_variants(&dn, &enc_row.display_name).is_some()
+                                        || (!stem.is_empty()
+                                            && stem.len() >= 3
+                                            && to_leet_skeleton(&enc_row.display_name).contains(&stem));
+                                    if is_match && seen_local.insert(enc_row.display_name.to_ascii_lowercase()) {
+                                        locals.push(format!(
+                                            "{} (encounters: {}, id: {})",
+                                            enc_row.display_name,
+                                            enc_row.encounter_count,
+                                            enc_row.user_id.as_deref().unwrap_or("unknown")
+                                        ));
+                                    }
+                                    if locals.len() >= 25 {
+                                        break;
+                                    }
+                                }
+                                (c.settings.clone(), raw_key, locals)
+                            };
+
+                            let mut vrc_hits_fmt: Vec<String> = Vec::new();
+                            let mut merged_search_hits: Vec<UserSearchHit> = Vec::new();
+                            let mut seen_uids: HashSet<String> = HashSet::new();
+                            if api.is_authenticated() {
+                                for h in api.search_users(&dn).into_iter().take(15) {
+                                    if seen_uids.insert(h.id.clone()) {
+                                        vrc_hits_fmt.push(format!(
+                                            "{} ({}, {})",
+                                            h.display_name, h.id, h.trust_rank
+                                        ));
+                                        merged_search_hits.push(h);
+                                    }
+                                }
+                                let stem = to_leet_skeleton(&dn);
+                                if stem.len() >= 4 && !stem.eq_ignore_ascii_case(&dn) {
+                                    for h in api.search_users(&stem).into_iter().take(12) {
+                                        if seen_uids.insert(h.id.clone()) {
+                                            vrc_hits_fmt.push(format!(
+                                                "{} ({}, {}) [stem match]",
+                                                h.display_name, h.id, h.trust_rank
+                                            ));
+                                            merged_search_hits.push(h);
+                                        }
+                                    }
+                                }
+                            }
+
+                            let ai_res = ai_intel::investigate_watchlist_name_web(
+                                &settings,
+                                &api_key,
+                                &dn,
+                                &vrc_hits_fmt,
+                                &local_variants,
+                            );
+
+                            let mut c = core.lock().unwrap();
+                            c.ai_busy_status = None;
+                            if !merged_search_hits.is_empty() {
+                                c.user_search_results = merged_search_hits;
+                            }
+                            match ai_res {
+                                Ok(rep) => {
+                                    c.db.upsert_ai_intel_report(&rep);
+                                    c.watchlist_ai_investigation = Some(rep.clone());
+                                    c.db_cache_dirty = true;
+                                    c.status_message = Some(format!(
+                                        "Name Investigation [{}]: {} ({})",
+                                        rep.verdict, dn, rep.model
+                                    ));
+                                }
+                                Err(e) => {
+                                    let fallback_summary = if !vrc_hits_fmt.is_empty() || !local_variants.is_empty() {
+                                        format!(
+                                            "AI unavailable ({}). Found {} VRChat API hit(s) and {} local encounter variant(s):\nVRChat: {}\nLocal: {}",
+                                            e,
+                                            vrc_hits_fmt.len(),
+                                            local_variants.len(),
+                                            if vrc_hits_fmt.is_empty() { "None (sign in to query VRChat)".to_string() } else { vrc_hits_fmt.join("; ") },
+                                            if local_variants.is_empty() { "None".to_string() } else { local_variants.join("; ") }
+                                        )
+                                    } else {
+                                        format!("AI investigation error: {}", e)
+                                    };
+                                    c.watchlist_ai_investigation = Some(AiIntelReport {
+                                        id: Uuid::new_v4().to_string(),
+                                        target_key: format!("watch_web:{}", dn.to_ascii_lowercase()),
+                                        report_type: "watchlist_web_lookup".to_string(),
+                                        target_label: dn,
+                                        provider: "local".to_string(),
+                                        verdict: if vrc_hits_fmt.is_empty() && local_variants.is_empty() {
+                                            "ERROR".to_string()
+                                        } else {
+                                            "LOCAL_&_VRC_MATCHES".to_string()
+                                        },
+                                        summary: fallback_summary,
+                                        model: "local-scan".to_string(),
+                                        findings: vrc_hits_fmt,
+                                        matched_variants: local_variants,
+                                        sources: Vec::new(),
+                                        timestamp: EngineCore::now_ms(),
+                                    });
+                                    c.status_message = Some(format!("Watchlist Lookup finished ({})", e));
+                                }
+                            }
+                        }
                     }
                 }
             })
@@ -8563,6 +8925,80 @@ impl SentinelEngine {
             Ok(n) => format!("Cleared local database ({} rows wiped).", n),
             Err(e) => format!("Clear database failed: {}", e),
         });
+    }
+
+    pub fn clear_alerts_only(&self) {
+        let mut core = self.core.lock().unwrap();
+        match core.db.clear_alerts_only() {
+            Ok(n) => {
+                core.cached_alerts.clear();
+                core.db_cache_dirty = true;
+                core.status_message = Some(format!("Cleared {} alert record(s).", n));
+            }
+            Err(e) => {
+                core.status_message = Some(format!("Failed to clear alerts: {}", e));
+            }
+        }
+    }
+
+    pub fn trigger_speaker_trace_now(&self, snippet: String, keywords: Vec<String>) {
+        let (wn, loc, lobby_names) = {
+            let mut c = self.core.lock().unwrap();
+            c.status_message = Some("Capturing VRChat frame for AI nametag speaker trace...".to_string());
+            let names: Vec<String> = c
+                .players
+                .values()
+                .filter(|p| !p.is_local_player)
+                .map(|p| p.display_name.clone())
+                .collect();
+            (c.instance.world_name.clone(), c.instance.location.clone(), names)
+        };
+        let _ = self.bg_tx.send(BgCmd::RunSpeakerTraceCapture {
+            matched_keywords: keywords,
+            snippet,
+            world_name: wn,
+            location: loc,
+            lobby_names,
+        });
+    }
+
+    pub fn clear_speaker_traces(&self) {
+        let mut core = self.core.lock().unwrap();
+        core.db.clear_speaker_trace_incidents();
+        core.cached_speaker_incidents.clear();
+        core.cached_speaker_suspects.clear();
+        core.db_cache_dirty = true;
+        core.status_message = Some("Cleared AI speaker trace history.".to_string());
+    }
+
+    pub fn investigate_watchlist_username(&self, username: String) {
+        let _ = self.bg_tx.send(BgCmd::RunWatchlistNameInvestigation { username });
+    }
+
+    pub fn save_field_mod_report(&self, report: FieldModReport) {
+        let mut core = self.core.lock().unwrap();
+        match core.db.insert_field_mod_report(&report) {
+            Ok(_) => {
+                core.cached_field_mod_reports = core.db.list_field_mod_reports(300);
+                core.db_cache_dirty = true;
+                core.status_message = Some(format!(
+                    "Saved Field Report [{}] for {} ({})",
+                    report.format_codes_only(),
+                    report.target_display_name,
+                    report.day_key
+                ));
+            }
+            Err(e) => {
+                core.status_message = Some(format!("Failed to save report: {}", e));
+            }
+        }
+    }
+
+    pub fn delete_field_mod_report(&self, id: &str) {
+        let mut core = self.core.lock().unwrap();
+        let _ = core.db.delete_field_mod_report(id);
+        core.cached_field_mod_reports = core.db.list_field_mod_reports(300);
+        core.db_cache_dirty = true;
     }
 
     pub fn import_electron_db_now(&self) -> Result<ImportSummary, String> {
@@ -9668,6 +10104,36 @@ impl SentinelEngine {
             .get_multi_place_links(user_key, user_id, 20)
     }
 
+    pub fn get_user_common_avatars(
+        &self,
+        user_key: &str,
+        user_id: Option<&str>,
+        display_name: &str,
+    ) -> Vec<UserCommonAvatar> {
+        self.core
+            .lock()
+            .unwrap()
+            .db
+            .get_user_common_avatars(user_key, user_id, display_name, 12)
+    }
+
+    pub fn get_user_last_seen_detail(
+        &self,
+        user_key: &str,
+        user_id: Option<&str>,
+        display_name: &str,
+    ) -> Option<UserLastSeenDetail> {
+        self.core
+            .lock()
+            .unwrap()
+            .db
+            .get_user_last_seen_detail(user_key, user_id, display_name)
+    }
+
+    pub fn get_cached_profile_detail(&self, user_id: &str) -> Option<CachedUserProfileDetail> {
+        self.core.lock().unwrap().db.get_cached_profile_detail(user_id)
+    }
+
     pub fn test_alert_popup(&self) {
         let mut c = self.core.lock().unwrap();
         let now = EngineCore::now_ms();
@@ -10708,4 +11174,76 @@ fn speech_cfg_from_settings(s: &AppSettings) -> SpeechRunConfig {
         mic_device_id: s.chatbox.stt_mic_device_id.clone(),
         speaker_device_id: s.chatbox.stt_speaker_device_id.clone(),
     }
+}
+
+pub fn compute_speaker_suspect_tallies(
+    incidents: &[SpeakerTraceIncident],
+    players: &[LivePlayer],
+) -> Vec<SpeakerSuspectTally> {
+    let mut map: HashMap<String, SpeakerSuspectTally> = HashMap::new();
+    for inc in incidents {
+        let talk_low: HashSet<String> = inc
+            .talking_cue_names
+            .iter()
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        let mut seen_in_inc: HashSet<String> = HashSet::new();
+        for raw_name in inc.identified_names.iter().chain(inc.talking_cue_names.iter()) {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key_low = trimmed.to_ascii_lowercase();
+            if !seen_in_inc.insert(key_low.clone()) {
+                continue;
+            }
+            let live_match = players
+                .iter()
+                .find(|p| p.display_name.eq_ignore_ascii_case(trimmed));
+            let canonical_name = live_match
+                .map(|p| p.display_name.clone())
+                .unwrap_or_else(|| trimmed.to_string());
+            let canonical_uid = live_match.and_then(|p| p.user_id.clone());
+            let canonical_key = live_match
+                .map(|p| p.key.clone())
+                .unwrap_or_else(|| norm_key(&canonical_name));
+
+            let has_talk = talk_low.contains(&key_low);
+            let entry = map.entry(key_low).or_insert_with(|| SpeakerSuspectTally {
+                user_key: canonical_key,
+                user_id: canonical_uid.clone(),
+                display_name: canonical_name,
+                hit_count: 0,
+                talking_badge_hits: 0,
+                last_seen_ms: inc.timestamp,
+                matched_keywords: Vec::new(),
+            });
+            if entry.user_id.is_none() && canonical_uid.is_some() {
+                entry.user_id = canonical_uid;
+            }
+            entry.hit_count += 1;
+            if has_talk {
+                entry.talking_badge_hits += 1;
+            }
+            if inc.timestamp > entry.last_seen_ms {
+                entry.last_seen_ms = inc.timestamp;
+            }
+            for kw in &inc.matched_keywords {
+                if !entry.matched_keywords.iter().any(|k| k.eq_ignore_ascii_case(kw)) {
+                    entry.matched_keywords.push(kw.clone());
+                }
+            }
+        }
+    }
+    let mut out: Vec<SpeakerSuspectTally> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        let sa = a.talking_badge_hits * 3 + a.hit_count;
+        let sb = b.talking_badge_hits * 3 + b.hit_count;
+        sb.cmp(&sa)
+            .then_with(|| b.hit_count.cmp(&a.hit_count))
+            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+    });
+    out
 }

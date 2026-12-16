@@ -1,13 +1,14 @@
 use crate::models::{
     AiIntelReport, AlertRecord, AnalyticsBundle, AppSettings, AutoModRule, AutoShieldFlags,
-    AvatarCrossLink, AvatarHistoryRecord, CachedProfileSnapshot, ChatMessageRecord,
-    CoInstanceCluster, CoInstanceLink, CrashSnapshot, CustomTag, EncounterRecord, EntityTagRecord,
-    FriendLogEntry, ImportSummary, InstanceActionLog, InstanceHistoryRecord,
-    InstanceParticipantRecord, LocalFavoriteItem, ModerationIncident, MultiPlaceLink,
-    MutualEntityRef, NoteEntityType, OnlinePresenceEntry, PersistentNote, PlayerDetailProfile,
-    PlayerGroupSummary, ProfileChangeRecord, ResourceLoadEvent, Severity, SharedInstanceRecord,
-    SocialFeedEntry, UserActivityProfile, UserShieldOverride, VrcwatchShareFile, WatchlistEntry,
-    WatchlistSubscription, WorldVisitSummary,
+    AvatarCrossLink, AvatarHistoryRecord, CachedProfileSnapshot, CachedUserProfileDetail,
+    ChatMessageRecord, CoInstanceCluster, CoInstanceLink, CrashSnapshot, CustomTag,
+    EncounterRecord, EntityTagRecord, FieldModReport, FriendLogEntry, ImportSummary,
+    InstanceActionLog, InstanceHistoryRecord, InstanceParticipantRecord, LocalFavoriteItem,
+    ModerationIncident, MultiPlaceLink, MutualEntityRef, NoteEntityType, OnlinePresenceEntry,
+    PersistentNote, PlayerDetailProfile, PlayerGroupSummary, ProfileChangeRecord,
+    ResourceLoadEvent, Severity, SharedInstanceRecord, SocialFeedEntry, SpeakerTraceIncident,
+    UserActivityProfile, UserCommonAvatar, UserLastSeenDetail, UserShieldOverride,
+    VrcwatchShareFile, WatchlistEntry, WatchlistSubscription, WorldVisitSummary,
 };
 use chrono::{Datelike, TimeZone, Timelike};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -601,6 +602,39 @@ impl Database {
                 UNIQUE(report_type, target_key)
             );
             CREATE INDEX IF NOT EXISTS idx_ai_reports_ts ON ai_intel_reports(timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS field_mod_reports (
+                id TEXT PRIMARY KEY,
+                timestamp INTEGER NOT NULL,
+                day_key TEXT NOT NULL,
+                instance_location TEXT,
+                world_name TEXT,
+                target_display_name TEXT NOT NULL,
+                target_user_id TEXT,
+                profile_url TEXT NOT NULL DEFAULT '',
+                codes_json TEXT NOT NULL DEFAULT '[]',
+                video_clip_link TEXT NOT NULL DEFAULT '',
+                comments TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_field_mod_ts ON field_mod_reports(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_field_mod_day ON field_mod_reports(day_key DESC);
+
+            CREATE TABLE IF NOT EXISTS speaker_trace_incidents (
+                id TEXT PRIMARY KEY,
+                timestamp INTEGER NOT NULL,
+                matched_keywords_json TEXT NOT NULL DEFAULT '[]',
+                snippet TEXT NOT NULL DEFAULT '',
+                screenshot_path TEXT,
+                identified_names_json TEXT NOT NULL DEFAULT '[]',
+                talking_cue_names_json TEXT NOT NULL DEFAULT '[]',
+                ai_summary TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                error TEXT,
+                world_name TEXT,
+                location TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_speaker_trace_ts ON speaker_trace_incidents(timestamp DESC);
             ",
         )?;
 
@@ -4069,5 +4103,285 @@ impl Database {
         let inst: i64 = self.conn.query_row("SELECT COUNT(*) FROM instance_history", [], |r| r.get(0)).unwrap_or(0);
         let avs: i64 = self.conn.query_row("SELECT COUNT(*) FROM avatar_history", [], |r| r.get(0)).unwrap_or(0);
         (notes, enc, wl, alerts, inst, avs)
+    }
+
+    pub fn clear_alerts_only(&self) -> rusqlite::Result<usize> {
+        self.conn.execute("DELETE FROM alerts", [])
+    }
+
+    pub fn insert_field_mod_report(&self, r: &FieldModReport) -> rusqlite::Result<()> {
+        let codes_json = serde_json::to_string(&r.codes).unwrap_or_else(|_| "[]".to_string());
+        let tags_json = serde_json::to_string(&r.tags).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO field_mod_reports
+             (id, timestamp, day_key, instance_location, world_name, target_display_name, target_user_id, profile_url, codes_json, video_clip_link, comments, tags_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                r.id,
+                r.timestamp,
+                r.day_key,
+                r.instance_location,
+                r.world_name,
+                r.target_display_name,
+                r.target_user_id,
+                r.profile_url,
+                codes_json,
+                r.video_clip_link,
+                r.comments,
+                tags_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_field_mod_reports(&self, limit: usize) -> Vec<FieldModReport> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, timestamp, day_key, instance_location, world_name, target_display_name, target_user_id, profile_url, codes_json, video_clip_link, comments, tags_json
+             FROM field_mod_reports
+             ORDER BY timestamp DESC
+             LIMIT ?",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            let cj: String = r.get(8)?;
+            let tj: String = r.get(11)?;
+            Ok(FieldModReport {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                day_key: r.get(2)?,
+                instance_location: r.get(3)?,
+                world_name: r.get(4)?,
+                target_display_name: r.get(5)?,
+                target_user_id: r.get(6)?,
+                profile_url: r.get(7)?,
+                codes: serde_json::from_str(&cj).unwrap_or_default(),
+                video_clip_link: r.get(9)?,
+                comments: r.get(10)?,
+                tags: serde_json::from_str(&tj).unwrap_or_default(),
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn delete_field_mod_report(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM field_mod_reports WHERE id = ?", params![id])?;
+        Ok(())
+    }
+
+    pub fn insert_speaker_trace_incident(&self, inc: &SpeakerTraceIncident) -> rusqlite::Result<()> {
+        let kw_json =
+            serde_json::to_string(&inc.matched_keywords).unwrap_or_else(|_| "[]".to_string());
+        let id_json =
+            serde_json::to_string(&inc.identified_names).unwrap_or_else(|_| "[]".to_string());
+        let tk_json =
+            serde_json::to_string(&inc.talking_cue_names).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO speaker_trace_incidents
+             (id, timestamp, matched_keywords_json, snippet, screenshot_path, identified_names_json, talking_cue_names_json, ai_summary, provider, error, world_name, location)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                inc.id,
+                inc.timestamp,
+                kw_json,
+                inc.snippet,
+                inc.screenshot_path,
+                id_json,
+                tk_json,
+                inc.ai_summary,
+                inc.provider,
+                inc.error,
+                inc.world_name,
+                inc.location
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_speaker_trace_incidents(&self, limit: usize) -> Vec<SpeakerTraceIncident> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, timestamp, matched_keywords_json, snippet, screenshot_path, identified_names_json, talking_cue_names_json, ai_summary, provider, error, world_name, location
+             FROM speaker_trace_incidents
+             ORDER BY timestamp DESC
+             LIMIT ?",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            let kj: String = r.get(2)?;
+            let ij: String = r.get(5)?;
+            let tj: String = r.get(6)?;
+            Ok(SpeakerTraceIncident {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                matched_keywords: serde_json::from_str(&kj).unwrap_or_default(),
+                snippet: r.get(3)?,
+                screenshot_path: r.get(4)?,
+                identified_names: serde_json::from_str(&ij).unwrap_or_default(),
+                talking_cue_names: serde_json::from_str(&tj).unwrap_or_default(),
+                ai_summary: r.get(7)?,
+                provider: r.get(8)?,
+                error: r.get(9)?,
+                world_name: r.get(10)?,
+                location: r.get(11)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn clear_speaker_trace_incidents(&self) {
+        let _ = self.conn.execute("DELETE FROM speaker_trace_incidents", []);
+    }
+
+    pub fn get_user_common_avatars(
+        &self,
+        user_key: &str,
+        user_id: Option<&str>,
+        display_name: &str,
+        limit: usize,
+    ) -> Vec<UserCommonAvatar> {
+        let uid_low = user_id.unwrap_or("").trim().to_ascii_lowercase();
+        let dn_low = display_name.trim().to_ascii_lowercase();
+        let uk_low = user_key.trim().to_ascii_lowercase();
+        let dn_match = if dn_low.is_empty() { uk_low.clone() } else { dn_low };
+        let mut stmt = match self.conn.prepare(
+            "SELECT avatar_name, MAX(author_name), MAX(avatar_id), COUNT(*) AS cnt, MAX(timestamp) AS last_ts
+             FROM avatar_history
+             WHERE (
+                (? != '' AND lower(COALESCE(wearer_user_id, '')) = ?)
+                OR (? != '' AND lower(COALESCE(wearer_display_name, '')) = ?)
+             )
+             GROUP BY lower(avatar_name)
+             ORDER BY cnt DESC, last_ts DESC
+             LIMIT ?",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(
+            params![uid_low, uid_low, dn_match, dn_match, limit as i64],
+            |r| {
+                Ok(UserCommonAvatar {
+                    avatar_name: r.get(0)?,
+                    author_name: r.get(1)?,
+                    avatar_id: r.get(2)?,
+                    wear_count: r.get(3)?,
+                    last_seen_ms: r.get(4)?,
+                })
+            },
+        )
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_user_last_seen_detail(
+        &self,
+        user_key: &str,
+        user_id: Option<&str>,
+        display_name: &str,
+    ) -> Option<UserLastSeenDetail> {
+        let uk_low = user_key.trim().to_ascii_lowercase();
+        let uid_low = user_id.unwrap_or("").trim().to_ascii_lowercase();
+        let dn_low = display_name.trim().to_ascii_lowercase();
+
+        let enc = self.get_encounter(user_key).ok().flatten().or_else(|| {
+            if !uid_low.is_empty() {
+                self.get_encounter(&uid_low).ok().flatten()
+            } else {
+                None
+            }
+        });
+
+        let latest_part: Option<(String, String, Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT instance_history_id, location, world_name, COALESCE(left_at, joined_at) as ts
+                 FROM instance_participants
+                 WHERE lower(user_key) = ?
+                    OR (? != '' AND lower(COALESCE(user_id, '')) = ?)
+                    OR (? != '' AND lower(display_name) = ?)
+                 ORDER BY ts DESC
+                 LIMIT 1",
+                params![uk_low, uid_low, uid_low, dn_low, dn_low],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let mut co_players: Vec<(Option<String>, String, Option<String>)> = Vec::new();
+        if let Some((ref inst_id, _, _, _)) = latest_part {
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT user_id, display_name, last_avatar_name
+                 FROM instance_participants
+                 WHERE instance_history_id = ?
+                   AND lower(user_key) != ?
+                   AND (? = '' OR lower(COALESCE(user_id, '')) != ?)
+                 ORDER BY dwell_seconds DESC, joined_at ASC
+                 LIMIT 30",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![inst_id, uk_low, uid_low, uid_low], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                }) {
+                    co_players = rows.flatten().collect();
+                }
+            }
+        }
+
+        if enc.is_none() && latest_part.is_none() {
+            return None;
+        }
+        let world_name = latest_part
+            .as_ref()
+            .and_then(|p| p.2.clone())
+            .or_else(|| enc.as_ref().and_then(|e| e.last_world_name.clone()));
+        let location = latest_part
+            .as_ref()
+            .map(|p| p.1.clone())
+            .or_else(|| enc.as_ref().and_then(|e| e.last_world_id.clone()));
+        let last_seen_ms = latest_part
+            .as_ref()
+            .map(|p| p.3)
+            .unwrap_or_else(|| enc.as_ref().map(|e| e.last_seen).unwrap_or(0));
+        Some(UserLastSeenDetail {
+            world_name,
+            location,
+            last_seen_ms,
+            first_seen_ms: enc.as_ref().map(|e| e.first_seen).unwrap_or(last_seen_ms),
+            encounter_count: enc.as_ref().map(|e| e.encounter_count).unwrap_or(1),
+            total_seconds: enc.as_ref().map(|e| e.total_seconds).unwrap_or(0),
+            co_players,
+        })
+    }
+
+    pub fn get_cached_profile_detail(&self, user_id: &str) -> Option<CachedUserProfileDetail> {
+        self.conn
+            .query_row(
+                "SELECT display_name, bio, status_description, pronouns, trust_rank, account_created_at, last_platform, age_verified, is_vrc_plus, thumbnail_url, updated_at
+                 FROM player_profile_snapshots
+                 WHERE lower(user_id) = lower(?)",
+                params![user_id],
+                |r| {
+                    Ok(CachedUserProfileDetail {
+                        display_name: r.get(0)?,
+                        bio: r.get(1)?,
+                        status_description: r.get(2)?,
+                        pronouns: r.get(3)?,
+                        trust_rank: r.get(4)?,
+                        account_created_at: r.get(5)?,
+                        last_platform: r.get(6)?,
+                        age_verified: r.get::<_, i64>(7).unwrap_or(0) != 0,
+                        is_vrc_plus: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                        thumbnail_url: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .unwrap_or(None)
     }
 }

@@ -5,6 +5,7 @@ pub mod groups;
 pub mod helpers;
 pub mod notes_connections;
 pub mod overlays;
+pub mod radial_report;
 pub mod roster;
 pub mod social;
 pub mod tools_settings;
@@ -25,6 +26,7 @@ use crate::ui::groups::GroupsViewState;
 use crate::ui::helpers::{mask_str, render_player_modal, PlayerModalTarget, TextureCache};
 use crate::ui::notes_connections::NotesConnectionsViewState;
 use crate::ui::overlays::{MiniCategoryKind, OverlayState};
+use crate::ui::radial_report::RadialReportState;
 use crate::ui::roster::RosterViewState;
 use crate::ui::social::SocialViewState;
 use crate::ui::tools_settings::ToolsSettingsState;
@@ -39,6 +41,7 @@ pub enum NavPage {
     LiveRoster,
     Avatars,
     Watchlist,
+    Alerts,
     VoiceChatbox,
     ModerationChat,
     // SOCIAL & INTEL
@@ -56,7 +59,8 @@ impl NavPage {
         match self {
             Self::LiveRoster => "Live Roster",
             Self::Avatars => "Avatars & Flags",
-            Self::Watchlist => "Watchlist & Alerts",
+            Self::Watchlist => "Watchlist & Evaders",
+            Self::Alerts => "Alerts & Feed",
             Self::VoiceChatbox => "Chat OCR, Audio & Chatpad",
             Self::ModerationChat => "Moderation & Rules",
             Self::SocialHub => "Friends, Feed & Social",
@@ -84,6 +88,7 @@ pub struct SentinelApp {
     tools_state: ToolsSettingsState,
     chat_voice_state: ChatVoiceViewState,
     overlay_state: OverlayState,
+    radial_state: RadialReportState,
     auth_modal: AuthModalState,
     new_instance_dialog: NewInstanceDialogState,
     friends_sidebar: FriendsSidebarState,
@@ -115,6 +120,7 @@ impl SentinelApp {
             tools_state: ToolsSettingsState::default(),
             chat_voice_state: ChatVoiceViewState::default(),
             overlay_state: OverlayState::default(),
+            radial_state: RadialReportState::default(),
             auth_modal: AuthModalState::default(),
             new_instance_dialog: NewInstanceDialogState::default(),
             friends_sidebar: FriendsSidebarState::default(),
@@ -259,11 +265,17 @@ impl SentinelApp {
                     self.nav_button(
                         ui,
                         NavPage::Watchlist,
-                        "Watchlist & Alerts",
+                        "Watchlist & Evaders",
+                        Some((snap.watchlist.len().to_string(), ACCENT_BLUE)),
+                    );
+                    self.nav_button(
+                        ui,
+                        NavPage::Alerts,
+                        "Alerts & Feed",
                         if unread_alerts > 0 {
-                            Some((unread_alerts.to_string(), SEV_HIGH))
+                            Some((unread_alerts.to_string(), SEV_CRITICAL))
                         } else {
-                            Some((snap.watchlist.len().to_string(), ACCENT_BLUE))
+                            Some((snap.alerts.len().to_string(), TEXT_MUTED))
                         },
                     );
                     let ocr_voice_badge = if snap.ocr_active || snap.speech_speaker_active || snap.speech_mic_active {
@@ -572,6 +584,18 @@ impl SentinelApp {
                             .clicked()
                         {
                             self.engine.test_voicemod_hotkey_now(None);
+                        }
+                        if theme::pill_toggle_button(
+                            ui,
+                            "📋 F12 Report",
+                            self.overlay_state.show_f12_report_overlay,
+                            ACCENT_GOLD,
+                        )
+                        .on_hover_text("Toggle F12 Radial Moderation Report Menu")
+                        .clicked()
+                        {
+                            self.overlay_state.show_f12_report_overlay =
+                                !self.overlay_state.show_f12_report_overlay;
                         }
 
                         // 4. Unified Overlays & HUDs Dropdown (replaces 6 cluttered buttons!)
@@ -943,6 +967,10 @@ impl eframe::App for SentinelApp {
                     crate::win32::GlobalHotkeyAction::TriggerOcrScan => {
                         self.engine.trigger_ocr_scan_now();
                     }
+                    crate::win32::GlobalHotkeyAction::ToggleF12ReportOverlay => {
+                        self.overlay_state.show_f12_report_overlay =
+                            !self.overlay_state.show_f12_report_overlay;
+                    }
                     crate::win32::GlobalHotkeyAction::StreamerPanic => {
                         self.overlay_state.show_single_instance_hud = false;
                         self.overlay_state.show_perf_hud = false;
@@ -1009,6 +1037,13 @@ impl eframe::App for SentinelApp {
                         &mut self.modal,
                     ),
                     NavPage::Watchlist => watchlist::render(
+                        ui,
+                        &mut self.watchlist_state,
+                        &snap,
+                        &self.engine,
+                        &mut self.modal,
+                    ),
+                    NavPage::Alerts => watchlist::render_alerts_page(
                         ui,
                         &mut self.watchlist_state,
                         &snap,
@@ -1089,6 +1124,8 @@ impl eframe::App for SentinelApp {
             snap.settings.streamer_mode_enabled,
             &snap,
             &self.engine,
+            &mut self.textures,
+            &mut self.overlay_state,
         );
 
         // VRCX Account / Login, World Inspector & New Instance Builder Modals
@@ -1113,6 +1150,13 @@ impl eframe::App for SentinelApp {
             &snap,
             &self.engine,
             &mut self.modal,
+        );
+        radial_report::render_radial_report_viewport(
+            ctx,
+            &mut self.overlay_state,
+            &mut self.radial_state,
+            &snap,
+            &self.engine,
         );
 
         // Keep light periodic refresh alive for animations/countdowns/live voice meters

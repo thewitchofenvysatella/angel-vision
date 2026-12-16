@@ -2703,4 +2703,269 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn watchlist_ban_evader_branching_and_aliases_match_variants() {
+        let dir = std::env::temp_dir().join(format!("av_branch_wl_{}", uuid::Uuid::new_v4()));
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let db_path = dir.join("sentinel_branch.sqlite3");
+        let log_file = log_dir.join("output_log_2026-12-16_01-00-00.txt");
+        let init_txt = concat!(
+            "2026.12.16 01:00:00 Log        -  [Behaviour] Joining wrld_11111111-1111-1111-1111-111111111111:12345\n",
+            "2026.12.16 01:00:01 Log        -  [Behaviour] Entering Room: Test Club\n",
+        );
+        std::fs::write(&log_file, init_txt).unwrap();
+
+        let engine = engine::SentinelEngine::open_isolated(db_path, log_dir).unwrap();
+        engine.tick_poll(false);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+            writeln!(f, "2026.12.16 01:00:02 Log        -  [Behaviour] OnPlayerJoined H4t3r_02 (usr_11111111-1111-1111-1111-222222222222)").unwrap();
+            writeln!(f, "2026.12.16 01:00:03 Log        -  [Behaviour] OnPlayerJoined ShadowAltX (usr_11111111-1111-1111-1111-333333333333)").unwrap();
+            f.flush().unwrap();
+        }
+        engine.tick_poll(false);
+        let snap = engine.get_snapshot();
+        let p_leet = snap.players.iter().find(|p| p.display_name == "H4t3r_02").unwrap();
+        let p_alias = snap.players.iter().find(|p| p.display_name == "ShadowAltX").unwrap();
+
+        let mut wl = models::WatchlistEntry {
+            id: "wl-user-hater".to_string(),
+            entity_type: "user".to_string(),
+            target_value: "Hater".to_string(),
+            display_name: "Hater".to_string(),
+            severity: models::Severity::High,
+            priority: 1,
+            tags: vec!["Toxic".to_string()],
+            notes: "Ban evader test".to_string(),
+            alert_on_join: true,
+            alert_on_online: true,
+            alert_on_offline: false,
+            sound_enabled: true,
+            tts_enabled: false,
+            silent: false,
+            auto_shield: models::AutoShieldFlags::default(),
+            last_known_state: "unknown".to_string(),
+            last_known_location: None,
+            last_status_change: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        // Without ban-evader branching enabled, leet variant should not match
+        assert!(detection::match_watchlist_for_player(p_leet, &[wl.clone()], None).is_empty());
+
+        wl.set_ban_evader_branch(true);
+        wl.set_branch_aliases(vec!["ShadowAltX".to_string()]);
+        assert!(wl.is_ban_evader_branched());
+        assert_eq!(wl.visible_tags(), vec!["Toxic".to_string()]);
+
+        assert_eq!(detection::match_watchlist_for_player(p_leet, &[wl.clone()], None).len(), 1);
+        assert_eq!(detection::match_watchlist_for_player(p_alias, &[wl], None).len(), 1);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speaker_trace_tally_progressively_narrows_repeat_speaker() {
+        let incidents = vec![
+            models::SpeakerTraceIncident {
+                id: "t1".to_string(),
+                timestamp: 1000,
+                matched_keywords: vec!["slur".to_string()],
+                snippet: "bad word 1".to_string(),
+                screenshot_path: None,
+                identified_names: vec!["BystanderA".to_string(), "OffenderX".to_string()],
+                talking_cue_names: vec!["OffenderX".to_string()],
+                ai_summary: "Frame 1".to_string(),
+                provider: "gemini".to_string(),
+                error: None,
+                world_name: None,
+                location: None,
+            },
+            models::SpeakerTraceIncident {
+                id: "t2".to_string(),
+                timestamp: 2000,
+                matched_keywords: vec!["slur".to_string()],
+                snippet: "bad word 2".to_string(),
+                screenshot_path: None,
+                identified_names: vec!["BystanderB".to_string(), "OffenderX".to_string()],
+                talking_cue_names: vec!["OffenderX".to_string()],
+                ai_summary: "Frame 2".to_string(),
+                provider: "gemini".to_string(),
+                error: None,
+                world_name: None,
+                location: None,
+            },
+        ];
+        let tallies = engine::compute_speaker_suspect_tallies(&incidents, &[]);
+        assert_eq!(tallies[0].display_name, "OffenderX");
+        assert_eq!(tallies[0].hit_count, 2);
+        assert_eq!(tallies[0].talking_badge_hits, 2);
+        assert_eq!(tallies[1].hit_count, 1);
+    }
+
+    #[test]
+    fn f12_field_mod_report_codes_format_and_db_clear_alerts_work() {
+        assert_eq!(models::MODERATION_REASON_CODES.len(), 40);
+        assert_eq!(models::MODERATION_REASON_CODES[0].0, "01");
+        assert_eq!(models::MODERATION_REASON_CODES[39].0, "40");
+        assert_eq!(
+            std::mem::discriminant(&win32::GlobalHotkeyAction::ToggleF12ReportOverlay),
+            std::mem::discriminant(&win32::GlobalHotkeyAction::ToggleF12ReportOverlay)
+        );
+
+        let dir = std::env::temp_dir().join(format!("av_f12_rep_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = db::Database::open(&dir.join("rep.sqlite3")).unwrap();
+
+        let rep = models::FieldModReport {
+            id: "rep-1".to_string(),
+            timestamp: 1_700_000_000_000,
+            day_key: "2026-12-16".to_string(),
+            instance_location: Some("wrld_abc:999".to_string()),
+            world_name: Some("Black Cat".to_string()),
+            target_display_name: "BadGuest".to_string(),
+            target_user_id: Some("usr_bad_123".to_string()),
+            profile_url: "https://vrchat.com/home/user/usr_bad_123".to_string(),
+            codes: vec!["05".to_string(), "15".to_string()],
+            video_clip_link: "https://medal.tv/clip/xyz".to_string(),
+            comments: "Repeated racism + audio abuse".to_string(),
+            tags: vec!["BOS".to_string()],
+        };
+        assert_eq!(
+            rep.format_codes_only(),
+            "05 | Racism, 15 | Avatar/Mic Abuse (Audio, Particle, and/or Shader abuse)"
+        );
+        let full = rep.format_structured_report();
+        assert!(full.contains("User name vrc: BadGuest  https://vrchat.com/home/user/usr_bad_123"));
+        assert!(full.contains("Code: 05 | Racism, 15 | Avatar/Mic Abuse"));
+        assert!(full.contains("Video Clip Link: https://medal.tv/clip/xyz"));
+        assert!(full.contains("Comments: Repeated racism + audio abuse"));
+
+        db.insert_field_mod_report(&rep).unwrap();
+        let list = db.list_field_mod_reports(20);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].codes, vec!["05".to_string(), "15".to_string()]);
+        db.delete_field_mod_report("rep-1").unwrap();
+        assert!(db.list_field_mod_reports(20).is_empty());
+
+        // Verify clear_alerts_only wipes alerts while keeping field reports/notes intact
+        let alert = models::AlertRecord {
+            id: "a1".to_string(),
+            timestamp: 1000,
+            category: "watchlist".to_string(),
+            severity: models::Severity::High,
+            priority: 1,
+            priority_score: 500,
+            title: "Test Alert".to_string(),
+            message: "msg".to_string(),
+            user_id: None,
+            display_name: Some("Guest".to_string()),
+            world_name: None,
+            location: None,
+            note_preview: None,
+            tags: vec![],
+            evidence: vec![],
+            acknowledged: false,
+        };
+        db.record_alert(&alert).unwrap();
+        assert_eq!(db.list_alerts(10).len(), 1);
+        assert_eq!(db.clear_alerts_only().unwrap(), 1);
+        assert!(db.list_alerts(10).is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_profile_dossier_queries_common_avatars_and_last_seen_companions() {
+        let dir = std::env::temp_dir().join(format!("av_dossier_q_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = db::Database::open(&dir.join("dossier.sqlite3")).unwrap();
+
+        db.record_avatar(&models::AvatarHistoryRecord {
+            id: "avh1".to_string(),
+            timestamp: 1000,
+            avatar_id: Some("avtr_1".to_string()),
+            avatar_name: "FavAvi".to_string(),
+            author_name: Some("CreatorA".to_string()),
+            wearer_display_name: Some("TargetUser".to_string()),
+            wearer_user_id: Some("usr_t1".to_string()),
+            size_mb: None,
+            particle_systems: None,
+            colliders: None,
+            audio_sources: None,
+            perf_rank: None,
+        })
+        .unwrap();
+        db.record_avatar(&models::AvatarHistoryRecord {
+            id: "avh2".to_string(),
+            timestamp: 2000,
+            avatar_id: Some("avtr_1".to_string()),
+            avatar_name: "FavAvi".to_string(),
+            author_name: Some("CreatorA".to_string()),
+            wearer_display_name: Some("TargetUser".to_string()),
+            wearer_user_id: Some("usr_t1".to_string()),
+            size_mb: None,
+            particle_systems: None,
+            colliders: None,
+            audio_sources: None,
+            perf_rank: None,
+        })
+        .unwrap();
+
+        db.start_instance_history("inst1", "wrld_w1:111", "wrld_w1", "Sunset Bar", 5000)
+            .unwrap();
+        let _ = db.record_encounter("usr_t1", Some("usr_t1"), "TargetUser", 6000, true, Some("wrld_w1"), Some("Sunset Bar"), Some("FavAvi"));
+        db.upsert_participant(
+            "inst1",
+            "wrld_w1:111",
+            "wrld_w1",
+            Some("Sunset Bar"),
+            "usr_t1",
+            Some("usr_t1"),
+            "TargetUser",
+            5000,
+            Some(6000),
+            600,
+            "left",
+            None,
+            Some("FavAvi"),
+        )
+        .unwrap();
+        db.upsert_participant(
+            "inst1",
+            "wrld_w1:111",
+            "wrld_w1",
+            Some("Sunset Bar"),
+            "usr_co",
+            Some("usr_co"),
+            "CompanionOne",
+            5100,
+            Some(6100),
+            500,
+            "left",
+            None,
+            Some("OtherAvi"),
+        )
+        .unwrap();
+
+        let avs = db.get_user_common_avatars("usr_t1", Some("usr_t1"), "TargetUser", 10);
+        assert_eq!(avs.len(), 1);
+        assert_eq!(avs[0].avatar_name, "FavAvi");
+        assert_eq!(avs[0].wear_count, 2);
+
+        let ls = db
+            .get_user_last_seen_detail("usr_t1", Some("usr_t1"), "TargetUser")
+            .expect("Expected last seen detail");
+        assert_eq!(ls.world_name.as_deref(), Some("Sunset Bar"));
+        assert_eq!(ls.co_players.len(), 1);
+        assert_eq!(ls.co_players[0].1, "CompanionOne");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
