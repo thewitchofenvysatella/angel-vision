@@ -1735,7 +1735,7 @@ pub fn render_settings_view(
                     ui.label("Min gap between VRChat API calls:");
                     let mut gap = s.api_rate_limit_ms as i32;
                     if ui
-                        .add(egui::Slider::new(&mut gap, 500..=5000).suffix("ms"))
+                        .add(egui::Slider::new(&mut gap, 250..=3000).suffix("ms"))
                         .changed()
                     {
                         s.api_rate_limit_ms = gap as u64;
@@ -1743,20 +1743,20 @@ pub fn render_settings_view(
                     }
                     ui.label("Max req/min:");
                     let mut rpm = s.api_max_req_per_min as i32;
-                    if ui.add(egui::Slider::new(&mut rpm, 5..=50)).changed() {
+                    if ui.add(egui::Slider::new(&mut rpm, 15..=90)).changed() {
                         s.api_max_req_per_min = rpm as u32;
                         changed = true;
                     }
                 });
                 ui.label(
-                    RichText::new("Fast Join Screening uses 2-call profile+groups probes + instant SQLite caching (skipping mutuals until Inspect), with automatic HTTP 429 cooldown protection.")
+                    RichText::new("Concurrent 3-worker lobby scanning fetches profiles, groups & mutuals across ALL lobby players seamlessly without 20s self-lockouts.")
                         .size(10.0)
                         .color(TEXT_DIM),
                 );
                 changed |= ui
                     .checkbox(
                         &mut s.auto_scan_instance_intel,
-                        "Auto-scan joining players via VRChat API (OFF by default to prevent account rate-limits)",
+                        "Auto-scan all lobby players via VRChat API (recommended; respects 429 cooldowns)",
                     )
                     .changed();
                 changed |= ui

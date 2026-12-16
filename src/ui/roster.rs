@@ -98,14 +98,27 @@ pub fn render(
         |ui| {
             if snap.auth.status == crate::models::AuthStatus::Authenticated && !snap.api_offline_mode {
                 let busy = snap.api_cooldown_secs > 0;
+                let uncached_cnt = snap
+                    .players
+                    .iter()
+                    .filter(|p| !p.is_local_player && !p.api_enriched)
+                    .count();
                 let lbl = if busy {
                     format!("API Cooldown ({}s)", snap.api_cooldown_secs)
+                } else if snap.lobby_scan_active {
+                    format!(
+                        "Scanning Lobby ({}/{})...",
+                        snap.lobby_scan_done,
+                        snap.lobby_scan_total.max(1)
+                    )
+                } else if uncached_cnt > 0 {
+                    format!("Scan Full Lobby ({} left)", uncached_cnt)
                 } else {
-                    "Fast Scan Lobby (Priority, max 20)".to_string()
+                    "Re-Scan Full Lobby".to_string()
                 };
                 if ui
                     .add_enabled(!busy, egui::Button::new(RichText::new(lbl).size(10.5)))
-                    .on_hover_text("Fast 2-call profile+groups scan prioritizing suspects & uncached newcomers (up to 20 users, skips mutuals until Inspect)")
+                    .on_hover_text("Concurrent 3-worker VRChat API scan across ALL players in the lobby (profiles, groups, and mutuals)")
                     .clicked()
                 {
                     engine.scan_lobby_profiles();

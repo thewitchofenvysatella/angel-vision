@@ -47,6 +47,7 @@ use crate::vrc_system;
 use crate::win32;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,11 +183,14 @@ pub struct Snapshot {
     pub speaker_trace_incidents: Vec<SpeakerTraceIncident>,
     pub speaker_suspect_tallies: Vec<SpeakerSuspectTally>,
     pub watchlist_ai_investigation: Option<AiIntelReport>,
-    // VRChat API Safety / Rate-Limit Telemetry
+    // VRChat API Safety / Rate-Limit Telemetry & Full Lobby Batch Scanner
     pub api_offline_mode: bool,
     pub api_cooldown_secs: u64,
     pub api_req_per_min: usize,
     pub api_max_req_per_min: usize,
+    pub lobby_scan_active: bool,
+    pub lobby_scan_done: usize,
+    pub lobby_scan_total: usize,
     // Real-time DXGI FPS & Photon/Network Ping Telemetry
     pub perf: PerfTelemetrySnapshot,
 }
@@ -402,6 +406,8 @@ struct EngineCore {
     recent_leave_times: HashMap<String, Vec<i64>>,
     profile_fetched_uids: HashSet<String>,
     lobby_scan_in_flight: HashSet<String>,
+    lobby_scan_tx: Sender<bool>,
+    lobby_scan_failed_uids: Arc<Mutex<HashSet<String>>>,
     recent_arrival_burst: VecDeque<(i64, String, String, Option<i64>)>,
     active_raid_wave_keys: HashSet<String>,
     pre_wave_arrivals: VecDeque<(i64, String, String)>,
@@ -2804,6 +2810,7 @@ impl EngineCore {
     }
 
     fn handle_log_events(&mut self, events: Vec<ParsedTelemetry>, is_catchup: bool, bg_tx: &Sender<BgCmd>) {
+        let mut need_lobby_batch_scan = false;
         for ev in events {
             let sev = ev.severity;
             match ev.event_type.as_str() {
@@ -2831,6 +2838,7 @@ impl EngineCore {
                     self.recent_ocr_keyword_overlap.clear();
                     self.profile_fetched_uids.clear();
                     self.lobby_scan_in_flight.clear();
+                    self.lobby_scan_failed_uids.lock().unwrap().clear();
                     self.recent_arrival_burst.clear();
                     self.active_raid_wave_keys.clear();
                     self.pre_wave_arrivals.clear();
@@ -3198,7 +3206,7 @@ impl EngineCore {
 
                     self.maybe_process_player_join_alerts(&ukey, is_catchup);
 
-                    // Auto scan player profile from VRChat API ONLY if explicitly enabled and NOT in Offline Mode
+                    // Queue batch full-lobby enrichment without saturating interactive API worker
                     if !is_catchup
                         && !is_local
                         && !self.settings.api_offline_mode
@@ -3209,13 +3217,10 @@ impl EngineCore {
                             if !self.profile_fetched_uids.contains(u)
                                 && !self.lobby_scan_in_flight.contains(u)
                             {
-                                self.lobby_scan_in_flight.insert(u.clone());
-                                let _ = bg_tx.send(BgCmd::EnrichPlayer {
-                                    user_id: u.clone(),
-                                    display_name: dname.clone(),
-                                    force: false,
-                                });
+                                need_lobby_batch_scan = true;
                             }
+                        } else {
+                            need_lobby_batch_scan = true;
                         }
                     }
                     let actor_match = self
@@ -3940,6 +3945,13 @@ impl EngineCore {
                     self.close_current_instance("Previous VRChat session closed");
                 }
             }
+        }
+        if self.settings.auto_scan_instance_intel
+            && !self.settings.api_offline_mode
+            && self.auth.status == AuthStatus::Authenticated
+            && (need_lobby_batch_scan || (is_catchup && !self.players.is_empty()))
+        {
+            let _ = self.lobby_scan_tx.send(false);
         }
     }
 
@@ -5681,6 +5693,9 @@ impl EngineCore {
             api_cooldown_secs: 0,
             api_req_per_min: 0,
             api_max_req_per_min: self.settings.api_max_req_per_min as usize,
+            lobby_scan_active: false,
+            lobby_scan_done: 0,
+            lobby_scan_total: 0,
             perf: PerfTelemetrySnapshot::default(),
         }
     }
@@ -5691,6 +5706,12 @@ pub struct SentinelEngine {
     core: Arc<Mutex<EngineCore>>,
     api: Arc<VrcApiClient>,
     bg_tx: Sender<BgCmd>,
+    lobby_scan_tx: Sender<bool>,
+    lobby_scan_active: Arc<AtomicBool>,
+    lobby_scan_rescan: Arc<AtomicBool>,
+    lobby_scan_done: Arc<AtomicUsize>,
+    lobby_scan_total: Arc<AtomicUsize>,
+    lobby_scan_failed_uids: Arc<Mutex<HashSet<String>>>,
     web_server: Arc<Mutex<Option<crate::web_server::RemoteWebServerHandle>>>,
     telemetry: Arc<crate::telemetry::TelemetryMonitor>,
 }
@@ -5744,16 +5765,17 @@ impl SentinelEngine {
             let _ = db.set_meta_flag("disable_mic_capture_v2", "\"done\"");
         }
 
-        // One-time migration to gentle VRChat API limits so we NEVER hammer the user's VRChat account
-        if auto_import_legacy && !settings.settings_safe_api_migrated {
-            settings.auto_scan_instance_intel = false;
-            settings.online_poll_enabled = false;
-            settings.online_poll_interval_seconds = settings.online_poll_interval_seconds.max(300);
-            settings.api_rate_limit_ms = settings.api_rate_limit_ms.max(1250);
-            settings.api_max_req_per_min = settings.api_max_req_per_min.clamp(10, 25);
-            settings.show_friends_sidebar = false;
-            settings.ui_scale = 0.90;
+        // Legacy v1 safe migration + v2 fast concurrent lobby scanning upgrade
+        if auto_import_legacy && !settings.settings_fast_api_v2 {
+            settings.auto_scan_instance_intel = true;
+            if settings.api_rate_limit_ms >= 1000 || settings.api_rate_limit_ms == 0 {
+                settings.api_rate_limit_ms = 420;
+            }
+            if settings.api_max_req_per_min <= 32 {
+                settings.api_max_req_per_min = 55;
+            }
             settings.settings_safe_api_migrated = true;
+            settings.settings_fast_api_v2 = true;
             let _ = db.save_settings(&settings);
         }
 
@@ -5783,6 +5805,12 @@ impl SentinelEngine {
 
         let (pipeline_tx, pipeline_rx) = mpsc::channel();
         let (bg_tx, bg_rx) = mpsc::channel::<BgCmd>();
+        let (lobby_scan_tx, lobby_scan_rx) = mpsc::channel::<bool>();
+        let lobby_scan_active = Arc::new(AtomicBool::new(false));
+        let lobby_scan_rescan = Arc::new(AtomicBool::new(false));
+        let lobby_scan_done = Arc::new(AtomicUsize::new(0));
+        let lobby_scan_total = Arc::new(AtomicUsize::new(0));
+        let lobby_scan_failed_uids = Arc::new(Mutex::new(HashSet::new()));
 
         let mut osc_listener = None;
         let mut osc_rx = None;
@@ -5855,6 +5883,8 @@ impl SentinelEngine {
             recent_leave_times: HashMap::new(),
             profile_fetched_uids: HashSet::new(),
             lobby_scan_in_flight: HashSet::new(),
+            lobby_scan_tx: lobby_scan_tx.clone(),
+            lobby_scan_failed_uids: lobby_scan_failed_uids.clone(),
             recent_arrival_burst: VecDeque::new(),
             active_raid_wave_keys: HashSet::new(),
             pre_wave_arrivals: VecDeque::new(),
@@ -5995,6 +6025,12 @@ impl SentinelEngine {
             core: core.clone(),
             api: api.clone(),
             bg_tx: bg_tx.clone(),
+            lobby_scan_tx: lobby_scan_tx.clone(),
+            lobby_scan_active: lobby_scan_active.clone(),
+            lobby_scan_rescan: lobby_scan_rescan.clone(),
+            lobby_scan_done: lobby_scan_done.clone(),
+            lobby_scan_total: lobby_scan_total.clone(),
+            lobby_scan_failed_uids: lobby_scan_failed_uids.clone(),
             web_server: Arc::new(Mutex::new(None)),
             telemetry,
         };
@@ -6002,7 +6038,18 @@ impl SentinelEngine {
         if auto_import_legacy {
             engine.sync_remote_web_server();
             let offline_start = core.lock().unwrap().settings.api_offline_mode;
-            Self::spawn_api_worker(core, api, bg_tx.clone(), bg_rx);
+            Self::spawn_api_worker(core.clone(), api.clone(), bg_tx.clone(), bg_rx);
+            Self::spawn_lobby_scanner(
+                core,
+                api,
+                bg_tx.clone(),
+                lobby_scan_rx,
+                lobby_scan_active,
+                lobby_scan_rescan,
+                lobby_scan_done,
+                lobby_scan_total,
+                lobby_scan_failed_uids,
+            );
             if !offline_start {
                 let _ = bg_tx.send(BgCmd::RestoreSession);
             }
@@ -6010,12 +6057,114 @@ impl SentinelEngine {
             let _ = bg_tx.send(BgCmd::RefreshAudioDevices);
             let _ = bg_tx.send(BgCmd::RefreshServerStatus);
         } else {
-            // Drain unused bg_rx cleanly without spawning network thread in isolated unit tests
+            // Drain unused channels cleanly without spawning network threads in isolated unit tests
             std::mem::forget(bg_rx);
+            std::mem::forget(lobby_scan_rx);
             engine.tick_poll(false);
         }
 
         Ok(engine)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_lobby_scanner(
+        core: Arc<Mutex<EngineCore>>,
+        api: Arc<VrcApiClient>,
+        bg_tx: Sender<BgCmd>,
+        lobby_scan_rx: Receiver<bool>,
+        lobby_scan_active: Arc<AtomicBool>,
+        lobby_scan_rescan: Arc<AtomicBool>,
+        lobby_scan_done: Arc<AtomicUsize>,
+        lobby_scan_total: Arc<AtomicUsize>,
+        lobby_scan_failed_uids: Arc<Mutex<HashSet<String>>>,
+    ) {
+        std::thread::Builder::new()
+            .name("vrc-lobby-scanner".to_string())
+            .spawn(move || {
+                while let Ok(initial_force) = lobby_scan_rx.recv() {
+                    let mut force = initial_force;
+                    while lobby_scan_rx.try_iter().any(|f| f) {
+                        force = true;
+                    }
+                    if api.is_offline_mode() || !api.is_authenticated() || api.cooldown_remaining_secs() > 0 {
+                        continue;
+                    }
+                    lobby_scan_active.store(true, Ordering::SeqCst);
+                    loop {
+                        lobby_scan_rescan.store(false, Ordering::SeqCst);
+                        let targets = {
+                            let c = core.lock().unwrap();
+                            let failed = lobby_scan_failed_uids.lock().unwrap();
+                            collect_lobby_scan_targets(&c.players, &failed, force)
+                        };
+                        if targets.is_empty() || api.is_offline_mode() || api.cooldown_remaining_secs() > 0 {
+                            break;
+                        }
+                        let total = targets.len();
+                        lobby_scan_total.store(total, Ordering::Relaxed);
+                        lobby_scan_done.store(0, Ordering::Relaxed);
+
+                        let (stream_tx, stream_rx) =
+                            mpsc::channel::<(String, Option<String>, String, Option<PlayerDetailProfile>)>();
+
+                        std::thread::scope(|s| {
+                            let api_ref = &api;
+                            let h = s.spawn(move || {
+                                let tx_owned = stream_tx;
+                                api_ref.fetch_lobby_profiles_batch(targets, 3, force, &tx_owned);
+                            });
+                            let mut done = 0usize;
+                            while let Ok((pkey, resolved_uid, dn, prof_opt)) = stream_rx.recv() {
+                                done += 1;
+                                lobby_scan_done.store(done, Ordering::Relaxed);
+                                let mut c = core.lock().unwrap();
+                                if let Some(prof) = prof_opt {
+                                    if let Some(ref ru) = resolved_uid {
+                                        lobby_scan_failed_uids.lock().unwrap().remove(&ru.to_ascii_lowercase());
+                                    }
+                                    c.apply_enriched_profile(prof, &bg_tx);
+                                    c.status_message = Some(format!(
+                                        "Scanning lobby profiles ({}/{})...",
+                                        done, total
+                                    ));
+                                } else if !api.is_offline_mode() && api.cooldown_remaining_secs() == 0 {
+                                    let fkey = resolved_uid
+                                        .unwrap_or_else(|| pkey.clone())
+                                        .to_ascii_lowercase();
+                                    lobby_scan_failed_uids.lock().unwrap().insert(fkey);
+                                    let _ = dn;
+                                }
+                            }
+                            let _ = h.join();
+                        });
+
+                        let mut c = core.lock().unwrap();
+                        c.db_cache_dirty = true;
+                        let rem = api.cooldown_remaining_secs();
+                        if rem > 0 {
+                            c.status_message = Some(format!(
+                                "Scanned {}/{} lobby profiles — paused {}s for VRChat 429 rate-limit recovery.",
+                                lobby_scan_done.load(Ordering::Relaxed),
+                                total,
+                                rem
+                            ));
+                            break;
+                        } else {
+                            c.status_message = Some(format!(
+                                "Completed full lobby profile scan ({}/{} updated).",
+                                lobby_scan_done.load(Ordering::Relaxed),
+                                total
+                            ));
+                        }
+                        force = false;
+                        if !lobby_scan_rescan.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    lobby_scan_active.store(false, Ordering::SeqCst);
+                }
+            })
+            .ok();
     }
 
     fn spawn_api_worker(
@@ -6049,6 +6198,10 @@ impl SentinelEngine {
                             if state.status == AuthStatus::Authenticated {
                                 // Lightweight sync only (2 calls) — never flood VRChat on startup!
                                 let _ = bg_tx.send(BgCmd::SyncSocialLite);
+                                let c = core.lock().unwrap();
+                                if c.settings.auto_scan_instance_intel && !c.players.is_empty() {
+                                    let _ = c.lobby_scan_tx.send(false);
+                                }
                             }
                         }
                         BgCmd::Login(u, p) => {
@@ -6086,9 +6239,13 @@ impl SentinelEngine {
                                 }
                             }
                             if state.status == AuthStatus::Authenticated && !api.is_offline_mode() {
-                                // Lightweight sync only — no automatic 40-player lobby scrape!
+                                // Lightweight sync only — no automatic 25-group flood on startup!
                                 let _ = bg_tx.send(BgCmd::SyncSocialLite);
-                                if let Some(wid) = core.lock().unwrap().instance.world_id.clone() {
+                                let c = core.lock().unwrap();
+                                if c.settings.auto_scan_instance_intel && !c.players.is_empty() {
+                                    let _ = c.lobby_scan_tx.send(false);
+                                }
+                                if let Some(wid) = c.instance.world_id.clone() {
                                     let _ = bg_tx.send(BgCmd::FetchWorldDetail {
                                         world_id: wid,
                                         for_current_instance: true,
@@ -6124,7 +6281,11 @@ impl SentinelEngine {
                             }
                             if state.status == AuthStatus::Authenticated && !api.is_offline_mode() {
                                 let _ = bg_tx.send(BgCmd::SyncSocialLite);
-                                if let Some(wid) = core.lock().unwrap().instance.world_id.clone() {
+                                let c = core.lock().unwrap();
+                                if c.settings.auto_scan_instance_intel && !c.players.is_empty() {
+                                    let _ = c.lobby_scan_tx.send(false);
+                                }
+                                if let Some(wid) = c.instance.world_id.clone() {
                                     let _ = bg_tx.send(BgCmd::FetchWorldDetail {
                                         world_id: wid,
                                         for_current_instance: true,
@@ -6196,79 +6357,8 @@ impl SentinelEngine {
                             }
                         }
                         BgCmd::ScanLobbyProfiles => {
-                            if api.is_offline_mode() {
-                                core.lock().unwrap().status_message = Some(
-                                    "Local-Log-Only Mode is ON — turn it off to scan VRChat profiles."
-                                        .to_string(),
-                                );
-                                continue;
-                            }
-                            let rem = api.cooldown_remaining_secs();
-                            if rem > 0 {
-                                core.lock().unwrap().status_message = Some(format!(
-                                    "VRChat API cooldown active ({}s) — scan paused to protect your account.",
-                                    rem
-                                ));
-                                continue;
-                            }
-                            // Priority sort: suspected bots, flagged alt links, 4-hex names, and Visitors first; 2-call fast probes up to 20!
-                            let targets: Vec<(String, String)> = {
-                                let c = core.lock().unwrap();
-                                let mut uncached: Vec<&LivePlayer> = c
-                                    .players
-                                    .values()
-                                    .filter(|p| !p.is_local_player && !p.api_enriched && p.user_id.is_some())
-                                    .collect();
-                                uncached.sort_by(|a, b| {
-                                    let pa = (
-                                        a.bot_risk_score,
-                                        !a.alt_pattern_matches.is_empty(),
-                                        detection::extract_trailing_4hex(&a.display_name).is_some(),
-                                        a.account_created_at.is_none(),
-                                    );
-                                    let pb = (
-                                        b.bot_risk_score,
-                                        !b.alt_pattern_matches.is_empty(),
-                                        detection::extract_trailing_4hex(&b.display_name).is_some(),
-                                        b.account_created_at.is_none(),
-                                    );
-                                    pb.cmp(&pa)
-                                });
-                                uncached
-                                    .into_iter()
-                                    .filter_map(|p| p.user_id.as_ref().map(|u| (u.clone(), p.display_name.clone())))
-                                    .take(20)
-                                    .collect()
-                            };
-                            let total = targets.len();
-                            let mut scanned = 0usize;
-                            for (idx, (uid, _dn)) in targets.into_iter().enumerate() {
-                                if api.is_offline_mode() || api.cooldown_remaining_secs() > 0 {
-                                    break;
-                                }
-                                if let Some(prof) = api.fetch_user_bot_probe(&uid) {
-                                    scanned += 1;
-                                    let mut c = core.lock().unwrap();
-                                    c.apply_enriched_profile(prof, &bg_tx);
-                                    c.status_message = Some(format!(
-                                        "Fast-scanning lobby ({}/{}, suspects prioritized)...",
-                                        idx + 1,
-                                        total
-                                    ));
-                                }
-                            }
-                            let mut c = core.lock().unwrap();
-                            if api.cooldown_remaining_secs() > 0 {
-                                c.status_message = Some(format!(
-                                    "Fast-scanned {}/{} profiles before pausing for VRChat rate-limit safety.",
-                                    scanned, total
-                                ));
-                            } else {
-                                c.status_message = Some(format!(
-                                    "Fast-scanned {} uncached lobby profiles (2-call priority scan).",
-                                    scanned
-                                ));
-                            }
+                            let c = core.lock().unwrap();
+                            let _ = c.lobby_scan_tx.send(false);
                         }
                         BgCmd::PollWatchlistOnline => {
                             if !api.is_authenticated()
@@ -6325,10 +6415,10 @@ impl SentinelEngine {
                             {
                                 continue;
                             }
-                            // Gentle 2-request sync: online friends + my groups (Pipeline WebSocket handles real-time diffs!)
+                            // Gentle cached sync: online friends + cached my_groups (15m TTL) so startup doesn't burn 25 API calls!
                             let online_fr = api.get_online_friends();
                             let groups = if api.cooldown_remaining_secs() == 0 {
-                                api.get_my_groups()
+                                api.get_my_groups_cached(false)
                             } else {
                                 Vec::new()
                             };
@@ -8242,6 +8332,26 @@ impl SentinelEngine {
                         }
                     }
 
+                    // Auto-complete any remaining uncached lobby players smoothly every 15s (zero API calls once lobby is 100% scanned)
+                    if tick % 15 == 0
+                        && !eng.lobby_scan_active.load(Ordering::Relaxed)
+                        && !eng.api.is_offline_mode()
+                        && eng.api.cooldown_remaining_secs() == 0
+                    {
+                        let need_scan = {
+                            let c = eng.core.lock().unwrap();
+                            c.settings.auto_scan_instance_intel
+                                && c.auth.status == AuthStatus::Authenticated
+                                && {
+                                    let failed = eng.lobby_scan_failed_uids.lock().unwrap();
+                                    !collect_lobby_scan_targets(&c.players, &failed, false).is_empty()
+                                }
+                        };
+                        if need_scan {
+                            let _ = eng.lobby_scan_tx.send(false);
+                        }
+                    }
+
                     // Gentle periodic polling — NEVER floods VRChat API!
                     // (VRChat WebSocket Pipeline already pushes real-time friend online/offline/location events.)
                     if tick % 300 == 0 {
@@ -8456,6 +8566,9 @@ impl SentinelEngine {
         snap.api_cooldown_secs = self.api.cooldown_remaining_secs();
         snap.api_req_per_min = self.api.requests_in_last_minute();
         snap.api_max_req_per_min = self.api.max_requests_per_minute();
+        snap.lobby_scan_active = self.lobby_scan_active.load(Ordering::Relaxed);
+        snap.lobby_scan_done = self.lobby_scan_done.load(Ordering::Relaxed);
+        snap.lobby_scan_total = self.lobby_scan_total.load(Ordering::Relaxed);
         snap.perf = self.telemetry.snapshot();
         snap
     }
@@ -9138,7 +9251,12 @@ impl SentinelEngine {
         });
     }
     pub fn scan_lobby_profiles(&self) {
-        let _ = self.bg_tx.send(BgCmd::ScanLobbyProfiles);
+        self.lobby_scan_failed_uids.lock().unwrap().clear();
+        if self.lobby_scan_active.load(Ordering::Relaxed) {
+            self.lobby_scan_rescan.store(true, Ordering::SeqCst);
+        } else {
+            let _ = self.lobby_scan_tx.send(false);
+        }
     }
     pub fn poll_watchlist_online_now(&self) {
         let _ = self.bg_tx.send(BgCmd::PollWatchlistOnline);
@@ -11246,4 +11364,51 @@ pub fn compute_speaker_suspect_tallies(
             .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
     });
     out
+}
+
+pub fn collect_lobby_scan_targets(
+    players: &HashMap<String, LivePlayer>,
+    failed_keys: &HashSet<String>,
+    force: bool,
+) -> Vec<(String, Option<String>, String)> {
+    let mut uncached: Vec<&LivePlayer> = players
+        .values()
+        .filter(|p| {
+            if p.is_local_player {
+                return false;
+            }
+            if !force && p.api_enriched && (!p.groups.is_empty() || p.bio.is_some() || p.account_created_at.is_some()) {
+                return false;
+            }
+            let fkey = p
+                .user_id
+                .as_deref()
+                .unwrap_or(&p.key)
+                .to_ascii_lowercase();
+            force || !failed_keys.contains(&fkey)
+        })
+        .collect();
+
+    uncached.sort_by(|a, b| {
+        let pa = (
+            a.bot_risk_score,
+            !a.alt_pattern_matches.is_empty(),
+            detection::extract_trailing_4hex(&a.display_name).is_some(),
+            a.account_created_at.is_none(),
+            a.user_id.is_some(),
+        );
+        let pb = (
+            b.bot_risk_score,
+            !b.alt_pattern_matches.is_empty(),
+            detection::extract_trailing_4hex(&b.display_name).is_some(),
+            b.account_created_at.is_none(),
+            b.user_id.is_some(),
+        );
+        pb.cmp(&pa)
+    });
+
+    uncached
+        .into_iter()
+        .map(|p| (p.key.clone(), p.user_id.clone(), p.display_name.clone()))
+        .collect()
 }

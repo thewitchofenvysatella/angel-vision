@@ -2968,4 +2968,70 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn full_lobby_scan_targets_all_players_without_20_cap_and_fast_defaults_hold() {
+        let def = models::AppSettings::default();
+        assert!(def.auto_scan_instance_intel);
+        assert!(def.api_max_req_per_min >= 50);
+        assert!(def.api_rate_limit_ms <= 500);
+
+        let dir = std::env::temp_dir().join(format!("av_full_lobby_{}", uuid::Uuid::new_v4()));
+        let log_dir = dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let db_path = dir.join("sentinel_full_lobby.sqlite3");
+        let log_file = log_dir.join("output_log_2026-12-16_02-00-00.txt");
+        let init_txt = concat!(
+            "2026.12.16 02:00:00 Log        -  [Behaviour] Joining wrld_44444444-4444-4444-4444-444444444444:10101\n",
+            "2026.12.16 02:00:01 Log        -  [Behaviour] Entering Room: Big Lobby\n",
+        );
+        std::fs::write(&log_file, init_txt).unwrap();
+
+        let eng = engine::SentinelEngine::open_isolated(db_path, log_dir).unwrap();
+        eng.tick_poll(false);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+            for i in 1..=35 {
+                writeln!(
+                    f,
+                    "2026.12.16 02:00:{:02} Log        -  [Behaviour] OnPlayerJoined GuestUser{:02} (usr_44444444-4444-4444-4444-{:012})",
+                    (i % 50) + 2,
+                    i,
+                    i
+                )
+                .unwrap();
+            }
+            f.flush().unwrap();
+        }
+        eng.tick_poll(false);
+        let snap = eng.get_snapshot();
+        assert_eq!(snap.players.len(), 35);
+
+        let mut pmap = std::collections::HashMap::new();
+        for p in snap.players {
+            pmap.insert(p.key.clone(), p);
+        }
+        let mut failed = std::collections::HashSet::new();
+        let all_targets = engine::collect_lobby_scan_targets(&pmap, &failed, false);
+        assert_eq!(
+            all_targets.len(),
+            35,
+            "Full lobby scan must target all 35 players rather than capping at 20"
+        );
+
+        failed.insert("usr_44444444-4444-4444-4444-000000000001".to_string());
+        let after_skip = engine::collect_lobby_scan_targets(&pmap, &failed, false);
+        assert_eq!(after_skip.len(), 34);
+        let forced = engine::collect_lobby_scan_targets(&pmap, &failed, true);
+        assert_eq!(forced.len(), 35);
+
+        let client = vrc_api::VrcApiClient::new(None);
+        client.set_rate_limits(420, 55);
+        assert_eq!(client.max_requests_per_minute(), 55);
+        assert_eq!(client.cooldown_remaining_secs(), 0);
+
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -2001,10 +2001,10 @@ fn default_5_u32() -> u32 {
     5
 }
 fn default_api_rate_limit_ms() -> u64 {
-    1250
+    420
 }
 fn default_api_max_req_per_min() -> u32 {
-    25
+    55
 }
 fn default_ui_scale() -> f32 {
     0.90
@@ -2176,6 +2176,8 @@ pub struct AppSettings {
     pub ui_scale: f32,
     #[serde(default)]
     pub settings_safe_api_migrated: bool,
+    #[serde(default)]
+    pub settings_fast_api_v2: bool,
     // New Account Flagging + AI Intel (Gemini Free API / Custom Endpoint) + Circular Transparent HUDs
     #[serde(default = "default_30_i64")]
     pub new_account_flag_days: i64,
@@ -2300,7 +2302,7 @@ impl Default for AppSettings {
             streamer_mode_enabled: false,
             always_on_top: false,
             vrcx_social_enabled: true,
-            auto_scan_instance_intel: false,
+            auto_scan_instance_intel: true,
             online_poll_enabled: false,
             online_poll_interval_seconds: 300,
             alert_cooldown_seconds: 45,
@@ -2433,10 +2435,11 @@ impl Default for AppSettings {
             ui_compact_cards: false,
             show_friends_sidebar: false,
             api_offline_mode: false,
-            api_rate_limit_ms: 900,
-            api_max_req_per_min: 32,
+            api_rate_limit_ms: 420,
+            api_max_req_per_min: 55,
             ui_scale: 0.90,
             settings_safe_api_migrated: true,
+            settings_fast_api_v2: true,
             new_account_flag_days: 30,
             alert_on_new_account_join: true,
             ai_provider: "gemini".to_string(),

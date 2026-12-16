@@ -121,6 +121,7 @@ pub struct VrcApiClient {
     max_req_per_min: AtomicUsize,
     world_cache: Mutex<HashMap<String, WorldCacheEntry>>,
     profile_cache: Mutex<HashMap<String, ProfileCacheEntry>>,
+    my_groups_cache: Mutex<Option<(Instant, Vec<ManagedGroupSummary>)>>,
     pub auth_state: Mutex<AuthSessionState>,
     ws_stop: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -133,7 +134,10 @@ impl VrcApiClient {
         let cfg = Config::builder()
             .tls_config(tls)
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(12)))
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_recv_response(Some(Duration::from_secs(16)))
+            .timeout_recv_body(Some(Duration::from_secs(16)))
+            .timeout_global(Some(Duration::from_secs(24)))
             .user_agent(USER_AGENT)
             .build();
         let agent = cfg.new_agent();
@@ -156,10 +160,11 @@ impl VrcApiClient {
             recent_requests: Mutex::new(VecDeque::new()),
             cooldown_until: Mutex::new(None),
             offline_mode: AtomicBool::new(false),
-            min_gap_ms: AtomicU64::new(900),
-            max_req_per_min: AtomicUsize::new(32),
+            min_gap_ms: AtomicU64::new(420),
+            max_req_per_min: AtomicUsize::new(55),
             world_cache: Mutex::new(HashMap::new()),
             profile_cache: Mutex::new(HashMap::new()),
+            my_groups_cache: Mutex::new(None),
             auth_state: Mutex::new(AuthSessionState::default()),
             ws_stop: Mutex::new(None),
         }
@@ -183,9 +188,9 @@ impl VrcApiClient {
 
     pub fn set_rate_limits(&self, min_gap_ms: u64, max_req_per_min: usize) {
         self.min_gap_ms
-            .store(min_gap_ms.clamp(450, 10_000), Ordering::Relaxed);
+            .store(min_gap_ms.clamp(250, 10_000), Ordering::Relaxed);
         self.max_req_per_min
-            .store(max_req_per_min.clamp(5, 60), Ordering::Relaxed);
+            .store(max_req_per_min.clamp(5, 90), Ordering::Relaxed);
     }
 
     pub fn trigger_cooldown_secs(&self, secs: u64) {
@@ -265,36 +270,66 @@ impl VrcApiClient {
         changed
     }
 
-    fn pace(&self) -> Result<(), String> {
-        // Hard per-minute sliding window cap (respects VRChat API limits, never hammers!)
-        let max_pm = self.max_req_per_min.load(Ordering::Relaxed).max(5);
-        {
-            let mut q = self.recent_requests.lock().unwrap();
-            let now = Instant::now();
-            let cutoff = now - Duration::from_secs(60);
-            while q.front().map(|t| *t < cutoff).unwrap_or(false) {
-                q.pop_front();
+    fn sleep_abortable(&self, dur: Duration, bypass_offline: bool) -> Result<(), String> {
+        let mut remaining = dur;
+        while !remaining.is_zero() {
+            if !bypass_offline && self.is_offline_mode() {
+                return Err("Local-Log-Only Mode active — VRChat API requests paused".to_string());
             }
-            if q.len() >= max_pm {
-                // Engage a gentle 20s pause instead of flooding VRChat
-                self.trigger_cooldown_secs(20);
+            if !bypass_offline && self.cooldown_remaining_secs() > 0 {
                 return Err(format!(
-                    "VRChat API safety cap ({}/min) reached — pausing 20s to protect your account",
-                    max_pm
+                    "VRChat API cooldown active ({}s remaining) — skipping request",
+                    self.cooldown_remaining_secs()
                 ));
+            }
+            let step = remaining.min(Duration::from_millis(150));
+            thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+        }
+        Ok(())
+    }
+
+    fn pace(&self, bypass_offline: bool) -> Result<(), String> {
+        // 1. Sliding 60s window wait: smoothly wait until oldest slot expires instead of tripping fake 20s errors!
+        let max_pm = self.max_req_per_min.load(Ordering::Relaxed).max(5);
+        loop {
+            let wait_for = {
+                let mut q = self.recent_requests.lock().unwrap();
+                let now = Instant::now();
+                let cutoff = now - Duration::from_secs(60);
+                while q.front().map(|t| *t < cutoff).unwrap_or(false) {
+                    q.pop_front();
+                }
+                if q.len() < max_pm {
+                    None
+                } else {
+                    Some(
+                        q.front()
+                            .map(|t| (*t + Duration::from_secs(60)).saturating_duration_since(now) + Duration::from_millis(80))
+                            .unwrap_or_else(|| Duration::from_millis(250)),
+                    )
+                }
+            };
+            match wait_for {
+                None => break,
+                Some(dur) => self.sleep_abortable(dur, bypass_offline)?,
             }
         }
 
-        let min_gap = Duration::from_millis(self.min_gap_ms.load(Ordering::Relaxed).clamp(600, 10_000));
-        let mut gate = self.rate_gate.lock().unwrap();
+        // 2. Reserve dispatch slot WITHOUT holding mutex across sleep so parallel workers overlap I/O cleanly!
+        let min_gap = Duration::from_millis(self.min_gap_ms.load(Ordering::Relaxed).clamp(250, 10_000));
+        let wait_until = {
+            let mut gate = self.rate_gate.lock().unwrap();
+            let now = Instant::now();
+            let scheduled = (*gate + min_gap).max(now);
+            *gate = scheduled;
+            self.recent_requests.lock().unwrap().push_back(scheduled);
+            scheduled
+        };
         let now = Instant::now();
-        let gap = now.saturating_duration_since(*gate);
-        if gap < min_gap {
-            thread::sleep(min_gap - gap);
+        if wait_until > now {
+            self.sleep_abortable(wait_until - now, bypass_offline)?;
         }
-        let stamped = Instant::now();
-        *gate = stamped;
-        self.recent_requests.lock().unwrap().push_back(stamped);
         Ok(())
     }
 
@@ -304,6 +339,17 @@ impl VrcApiClient {
         url: &str,
         extra_auth: Option<&str>,
         json_body: Option<&Value>,
+    ) -> Result<(u16, Value), String> {
+        self.request_json_inner(method, url, extra_auth, json_body, 1)
+    }
+
+    fn request_json_inner(
+        &self,
+        method: &str,
+        url: &str,
+        extra_auth: Option<&str>,
+        json_body: Option<&Value>,
+        retries_429: u8,
     ) -> Result<(u16, Value), String> {
         let is_vrchat_api = url.starts_with(API_BASE);
         let is_explicit_auth = extra_auth.is_some()
@@ -326,7 +372,7 @@ impl VrcApiClient {
         }
 
         if is_vrchat_api {
-            self.pace()?;
+            self.pace(is_explicit_auth)?;
         }
 
         let cookie = self.cookie_header();
@@ -374,15 +420,19 @@ impl VrcApiClient {
         let status = resp.status().as_u16();
         self.ingest_set_cookies(resp.headers());
 
-        // Hard 429 Circuit Breaker: NEVER retry immediately — immediately enter global cooldown!
+        // Handle real HTTP 429 cleanly: short retry once if <= 10s, else enter global cooldown.
         if status == 429 {
-            let wait_s = resp
+            let raw_wait = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(90)
-                .clamp(60, 240);
+                .unwrap_or(5);
+            if retries_429 > 0 && raw_wait <= 10 {
+                self.sleep_abortable(Duration::from_secs(raw_wait.clamp(1, 10) + 1), is_explicit_auth)?;
+                return self.request_json_inner(method, url, extra_auth, json_body, retries_429 - 1);
+            }
+            let wait_s = raw_wait.clamp(15, 120);
             self.trigger_cooldown_secs(wait_s);
             return Err(format!(
                 "VRChat returned 429 Too Many Requests — pausing all API calls for {}s",
@@ -612,6 +662,7 @@ impl VrcApiClient {
         }
         self.cookies.lock().unwrap().clear();
         self.profile_cache.lock().unwrap().clear();
+        *self.my_groups_cache.lock().unwrap() = None;
         *self.auth_state.lock().unwrap() = AuthSessionState::default();
     }
 
@@ -819,6 +870,67 @@ impl VrcApiClient {
     }
 
     pub fn get_user_full_profile(&self, user_id: &str, force_refresh: bool) -> Option<PlayerDetailProfile> {
+        self.fetch_user_profile_internal(user_id, force_refresh, true, true)
+    }
+
+    fn fetch_mutual_counts(&self, enc_uid: &str) -> (Option<i64>, Option<i64>) {
+        if let Ok((200, mc)) = self.request_json("GET", &format!("{}/users/{}/mutuals", API_BASE, enc_uid), None, None) {
+            (
+                mc.get("friends").and_then(|v| v.as_i64()),
+                mc.get("groups").and_then(|v| v.as_i64()),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    fn fetch_mutual_friends_list(&self, enc_uid: &str) -> Vec<MutualEntityRef> {
+        let mut out = Vec::new();
+        if let Ok((200, Value::Array(arr))) = self.request_json(
+            "GET",
+            &format!("{}/users/{}/mutuals/friends?n=50", API_BASE, enc_uid),
+            None,
+            None,
+        ) {
+            for f in arr {
+                if let Some(fid) = f.get("id").and_then(|v| v.as_str()) {
+                    out.push(MutualEntityRef {
+                        id: fid.to_string(),
+                        name: f.get("displayName").and_then(|v| v.as_str()).unwrap_or(fid).to_string(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn fetch_mutual_groups_list(&self, enc_uid: &str) -> Vec<MutualEntityRef> {
+        let mut out = Vec::new();
+        if let Ok((200, Value::Array(arr))) = self.request_json(
+            "GET",
+            &format!("{}/users/{}/mutuals/groups?n=50", API_BASE, enc_uid),
+            None,
+            None,
+        ) {
+            for g in arr {
+                if let Some(gid) = g.get("id").and_then(|v| v.as_str()) {
+                    out.push(MutualEntityRef {
+                        id: gid.to_string(),
+                        name: g.get("name").and_then(|v| v.as_str()).unwrap_or(gid).to_string(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn fetch_user_profile_internal(
+        &self,
+        user_id: &str,
+        force_refresh: bool,
+        resolve_world: bool,
+        include_mutuals: bool,
+    ) -> Option<PlayerDetailProfile> {
         if !self.is_authenticated()
             || !user_id.starts_with("usr_")
             || self.is_offline_mode()
@@ -839,59 +951,58 @@ impl VrcApiClient {
             return None;
         };
 
-        let mut mf_count = None;
-        let mut mg_count = None;
-        if let Ok((200, mc)) = self.request_json("GET", &format!("{}/users/{}/mutuals", API_BASE, enc_uid), None, None) {
-            mf_count = mc.get("friends").and_then(|v| v.as_i64());
-            mg_count = mc.get("groups").and_then(|v| v.as_i64());
-        }
-
-        // Only query mutual lists if VRChat actually reports > 0 mutuals (saves 2 API calls per player!)
-        let mut mutual_friends = Vec::new();
-        if mf_count.unwrap_or(0) > 0 {
-            if let Ok((200, Value::Array(arr))) = self.request_json(
-                "GET",
-                &format!("{}/users/{}/mutuals/friends?n=50", API_BASE, enc_uid),
-                None,
-                None,
-            ) {
-                for f in arr {
-                    if let Some(fid) = f.get("id").and_then(|v| v.as_str()) {
-                        mutual_friends.push(MutualEntityRef {
-                            id: fid.to_string(),
-                            name: f.get("displayName").and_then(|v| v.as_str()).unwrap_or(fid).to_string(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut mutual_groups = Vec::new();
-        if mg_count.unwrap_or(0) > 0 {
-            if let Ok((200, Value::Array(arr))) = self.request_json(
-                "GET",
-                &format!("{}/users/{}/mutuals/groups?n=50", API_BASE, enc_uid),
-                None,
-                None,
-            ) {
-                for g in arr {
-                    if let Some(gid) = g.get("id").and_then(|v| v.as_str()) {
-                        mutual_groups.push(MutualEntityRef {
-                            id: gid.to_string(),
-                            name: g.get("name").and_then(|v| v.as_str()).unwrap_or(gid).to_string(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let groups = self.fetch_user_groups_only(user_id);
-
         let loc = u.get("location").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let world_name = loc
-            .as_deref()
-            .and_then(|l| if l.starts_with("wrld_") { l.split(':').next() } else { None })
-            .and_then(|wid| self.get_world_name(wid));
+        let world_wid = if resolve_world {
+            loc.as_deref()
+                .and_then(|l| if l.starts_with("wrld_") { l.split(':').next() } else { None })
+                .map(|w| w.to_string())
+        } else {
+            None
+        };
+
+        // Run groups + mutual counts (+ cached/live world lookup) concurrently instead of sequentially!
+        let (groups, (mf_count, mg_count), world_name) = thread::scope(|s| {
+            let h_grp = s.spawn(|| self.fetch_user_groups_only(user_id));
+            let h_mut = s.spawn(|| {
+                if include_mutuals {
+                    self.fetch_mutual_counts(&enc_uid)
+                } else {
+                    (None, None)
+                }
+            });
+            let h_wld = s.spawn(|| world_wid.as_deref().and_then(|wid| self.get_world_name(wid)));
+            (
+                h_grp.join().unwrap_or_default(),
+                h_mut.join().unwrap_or((None, None)),
+                h_wld.join().unwrap_or(None),
+            )
+        });
+
+        // Only query mutual lists if VRChat actually reports > 0 mutuals, and fetch both concurrently!
+        let (mutual_friends, mutual_groups) = if include_mutuals && (mf_count.unwrap_or(0) > 0 || mg_count.unwrap_or(0) > 0) {
+            thread::scope(|s| {
+                let h_mf = s.spawn(|| {
+                    if mf_count.unwrap_or(0) > 0 {
+                        self.fetch_mutual_friends_list(&enc_uid)
+                    } else {
+                        Vec::new()
+                    }
+                });
+                let h_mg = s.spawn(|| {
+                    if mg_count.unwrap_or(0) > 0 {
+                        self.fetch_mutual_groups_list(&enc_uid)
+                    } else {
+                        Vec::new()
+                    }
+                });
+                (
+                    h_mf.join().unwrap_or_default(),
+                    h_mg.join().unwrap_or_default(),
+                )
+            })
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let profile = self.build_player_detail_profile(
             user_id,
@@ -1018,43 +1129,49 @@ impl VrcApiClient {
         );
     }
 
-    /// Lightweight 2-request security probe (`GET /users/{id}` + `GET /users/{id}/groups`)
-    /// used automatically on newly joining / suspected raid accounts without heavy mutual/world scraping.
+    /// Fast lobby probe: fetches user info, ALL groups, and mutuals check in parallel without blocking on world lookups.
     pub fn fetch_user_bot_probe(&self, user_id: &str) -> Option<PlayerDetailProfile> {
-        if !self.is_authenticated()
-            || !user_id.starts_with("usr_")
+        self.fetch_user_profile_internal(user_id, false, false, true)
+    }
+
+    /// Concurrently resolves missing `usr_` IDs and fetches complete lobby profiles across a worker pool,
+    /// streaming each finished profile immediately via `tx` so the live roster updates progressively.
+    pub fn fetch_lobby_profiles_batch(
+        &self,
+        targets: Vec<(String, Option<String>, String)>,
+        concurrency: usize,
+        force_refresh: bool,
+        tx: &Sender<(String, Option<String>, String, Option<PlayerDetailProfile>)>,
+    ) {
+        if targets.is_empty()
+            || !self.is_authenticated()
             || self.is_offline_mode()
             || self.cooldown_remaining_secs() > 0
         {
-            return None;
+            return;
         }
-        if let Some(hit) = self.profile_cache.lock().unwrap().get(user_id) {
-            if hit.fetched_at.elapsed() < Duration::from_secs(2700) {
-                return Some(hit.profile.clone());
+        let workers = concurrency.clamp(1, 4).min(targets.len());
+        let queue = Mutex::new(VecDeque::from(targets));
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if self.is_offline_mode() || self.cooldown_remaining_secs() > 0 {
+                        break;
+                    }
+                    let next = { queue.lock().unwrap().pop_front() };
+                    let Some((player_key, uid_opt, display_name)) = next else {
+                        break;
+                    };
+                    let resolved_uid = uid_opt
+                        .filter(|u| u.starts_with("usr_"))
+                        .or_else(|| self.resolve_user_id_by_name(&display_name));
+                    let prof = resolved_uid
+                        .as_deref()
+                        .and_then(|u| self.fetch_user_profile_internal(u, force_refresh, false, true));
+                    let _ = tx.send((player_key, resolved_uid, display_name, prof));
+                });
             }
-        }
-        let enc_uid = pct_encode(user_id);
-        let (200, u) = self
-            .request_json("GET", &format!("{}/users/{}", API_BASE, enc_uid), None, None)
-            .ok()?
-        else {
-            return None;
-        };
-        let groups = self.fetch_user_groups_only(user_id);
-        let loc = u.get("location").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let profile = self.build_player_detail_profile(
-            user_id,
-            &u,
-            loc,
-            None,
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            groups,
-        );
-        self.cache_profile(user_id, &profile);
-        Some(profile)
+        });
     }
 
     /// Resolves a VRChat user ID by exact display name (supporting `<stem> <4-hex>` suffix matching).
@@ -1105,6 +1222,17 @@ impl VrcApiClient {
     }
 
     pub fn get_my_groups(&self) -> Vec<ManagedGroupSummary> {
+        self.get_my_groups_cached(true)
+    }
+
+    pub fn get_my_groups_cached(&self, force: bool) -> Vec<ManagedGroupSummary> {
+        if !force {
+            if let Some((fetched_at, cached)) = &*self.my_groups_cache.lock().unwrap() {
+                if fetched_at.elapsed() < Duration::from_secs(900) {
+                    return cached.clone();
+                }
+            }
+        }
         let auth = self.get_auth_state();
         let Some(uid) = auth.user_id else {
             return Vec::new();
@@ -1112,57 +1240,77 @@ impl VrcApiClient {
         let Ok((200, Value::Array(arr))) = self.request_json("GET", &format!("{}/users/{}/groups", API_BASE, pct_encode(&uid)), None, None) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for g in arr.iter().take(25) {
-            let gid = g.get("groupId").or_else(|| g.get("id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if gid.is_empty() {
-                continue;
-            }
-            if let Ok((200, full)) = self.request_json("GET", &format!("{}/groups/{}?includeRoles=true", API_BASE, pct_encode(&gid)), None, None) {
-                let my_mem = full.get("myMember").unwrap_or(&Value::Null);
-                let my_role_ids: Vec<String> = my_mem
-                    .get("roleIds")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default();
-                let my_role_names: Vec<String> = full
-                    .get("roles")
-                    .and_then(|v| v.as_array())
-                    .map(|roles| {
-                        roles
-                            .iter()
-                            .filter_map(|r| {
-                                let rid = r.get("id")?.as_str()?;
-                                if my_role_ids.iter().any(|x| x == rid) {
-                                    r.get("name")?.as_str().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
+        let gids: Vec<String> = arr
+            .iter()
+            .take(25)
+            .filter_map(|g| {
+                let gid = g.get("groupId").or_else(|| g.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                (!gid.is_empty()).then(|| gid.to_string())
+            })
+            .collect();
+        let queue = Mutex::new(VecDeque::from(gids));
+        let out_mu = Mutex::new(Vec::new());
+        thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| loop {
+                    if self.is_offline_mode() || self.cooldown_remaining_secs() > 0 {
+                        break;
+                    }
+                    let gid_opt = { queue.lock().unwrap().pop_front() };
+                    let Some(gid) = gid_opt else {
+                        break;
+                    };
+                    if let Ok((200, full)) = self.request_json("GET", &format!("{}/groups/{}?includeRoles=true", API_BASE, pct_encode(&gid)), None, None) {
+                        let my_mem = full.get("myMember").unwrap_or(&Value::Null);
+                        let my_role_ids: Vec<String> = my_mem
+                            .get("roleIds")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                            .unwrap_or_default();
+                        let my_role_names: Vec<String> = full
+                            .get("roles")
+                            .and_then(|v| v.as_array())
+                            .map(|roles| {
+                                roles
+                                    .iter()
+                                    .filter_map(|r| {
+                                        let rid = r.get("id")?.as_str()?;
+                                        if my_role_ids.iter().any(|x| x == rid) {
+                                            r.get("name")?.as_str().map(|s| s.to_string())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
                             })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let my_perms: Vec<String> = my_mem
-                    .get("permissions")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default();
-                let owner_id = full.get("ownerId").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let is_owner = owner_id.as_deref() == Some(&uid);
+                            .unwrap_or_default();
+                        let my_perms: Vec<String> = my_mem
+                            .get("permissions")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                            .unwrap_or_default();
+                        let owner_id = full.get("ownerId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let is_owner = owner_id.as_deref() == Some(&uid);
 
-                out.push(ManagedGroupSummary {
-                    id: gid,
-                    name: full.get("name").and_then(|v| v.as_str()).unwrap_or("Group").to_string(),
-                    short_code: full.get("shortCode").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    discriminator: full.get("discriminator").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    member_count: full.get("memberCount").and_then(|v| v.as_i64()),
-                    owner_id,
-                    is_owner,
-                    my_role_names,
-                    my_permissions: my_perms,
-                    join_state: full.get("joinState").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        out_mu.lock().unwrap().push(ManagedGroupSummary {
+                            id: gid,
+                            name: full.get("name").and_then(|v| v.as_str()).unwrap_or("Group").to_string(),
+                            short_code: full.get("shortCode").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            discriminator: full.get("discriminator").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            member_count: full.get("memberCount").and_then(|v| v.as_i64()),
+                            owner_id,
+                            is_owner,
+                            my_role_names,
+                            my_permissions: my_perms,
+                            join_state: full.get("joinState").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        });
+                    }
                 });
             }
+        });
+        let out = out_mu.into_inner().unwrap();
+        if !out.is_empty() {
+            *self.my_groups_cache.lock().unwrap() = Some((Instant::now(), out.clone()));
         }
         out
     }
