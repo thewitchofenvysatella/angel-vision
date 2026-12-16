@@ -133,6 +133,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let shutdown_engine = engine.clone();
     let res = eframe::run_native(
         "Angel Vision",
         native_options,
@@ -141,6 +142,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(SentinelApp::new(engine, cc)))
         }),
     );
+    shutdown_engine.shutdown();
     write_startup_log(&format!("eframe::run_native returned: {:?}", res.is_ok()));
     res
 }
@@ -2654,6 +2656,7 @@ mod tests {
     #[test]
     fn mic_chatbox_dictation_defaults_off_and_resets_accidental_legacy_enable() {
         let def = models::ChatboxSettings::default();
+        assert!(!def.allow_mic_capture, "Microphone capture must default locked off");
         assert!(!def.stt_mic_enabled, "Mic capture must default off");
         assert!(
             !def.stt_auto_send_mic_osc,
@@ -2669,6 +2672,7 @@ mod tests {
         {
             let mut db = db::Database::open(&db_path).unwrap();
             let mut s = db.get_settings();
+            s.chatbox.allow_mic_capture = true;
             s.chatbox.stt_mic_enabled = true;
             s.chatbox.stt_auto_send_mic_osc = true;
             s.chatbox.stt_speaker_enabled = true;
@@ -2678,10 +2682,24 @@ mod tests {
         // Opening SentinelEngine applies the one-time safety reset (while keeping speaker hearing enabled!)
         let engine = engine::SentinelEngine::open_isolated(db_path, log_dir).unwrap();
         let snap = engine.get_snapshot();
+        assert!(!snap.settings.chatbox.allow_mic_capture);
         assert!(!snap.settings.chatbox.stt_mic_enabled);
         assert!(!snap.settings.chatbox.stt_auto_send_mic_osc);
         assert!(!snap.speech_mic_active);
         assert!(snap.settings.chatbox.stt_speaker_enabled);
+
+        // Attempting to start mic while allow_mic_capture is false must remain blocked
+        engine.set_speech_mic_active(true);
+        let snap_blocked = engine.get_snapshot();
+        assert!(!snap_blocked.settings.chatbox.stt_mic_enabled);
+        assert!(!snap_blocked.speech_mic_active);
+
+        // stop_all_audio_capture disables both playback hearing and mic flags cleanly
+        engine.stop_all_audio_capture();
+        let snap_stopped = engine.get_snapshot();
+        assert!(!snap_stopped.settings.chatbox.stt_speaker_enabled);
+        assert!(!snap_stopped.settings.chatbox.stt_mic_enabled);
+        engine.shutdown();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

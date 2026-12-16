@@ -265,6 +265,13 @@ pub fn render(
                         .color(TEXT_MAIN),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if (snap.speech_speaker_active || snap.speech_mic_active)
+                        && theme::danger_button(ui, "Stop All Audio")
+                            .on_hover_text("Immediately stop all audio capture workers (Playback & Mic)")
+                            .clicked()
+                    {
+                        engine.stop_all_audio_capture();
+                    }
                     let btn_txt = if snap.speech_speaker_active {
                         "Stop Listening"
                     } else {
@@ -352,13 +359,55 @@ pub fn render(
             }
         });
 
-        // Column 1: Microphone Voice-to-Chatbox
-        theme::glass_card_frame(if snap.speech_mic_active {
+        // Column 1: Microphone Capture Lock Status (or Optional Dictation when unlocked in Settings)
+        theme::glass_card_frame(if !snap.settings.chatbox.allow_mic_capture {
+            ACCENT_BLUE
+        } else if snap.speech_mic_active {
             SEV_TRUSTED
         } else {
             ACCENT_CYAN
         })
         .show(&mut cols[1], |ui| {
+            if !snap.settings.chatbox.allow_mic_capture {
+                ui.horizontal(|ui| {
+                    theme::status_dot(ui, TEXT_DIM, 9.0);
+                    ui.label(
+                        RichText::new("Microphone Capture: LOCKED OFF (Game Audio Only)")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_MAIN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::danger_button(ui, "Stop All Audio").clicked() {
+                            engine.stop_all_audio_capture();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let out_dev = snap
+                    .audio_output_devices
+                    .iter()
+                    .find(|d| d.id == snap.settings.chatbox.stt_speaker_device_id)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("Windows Default Playback (WASAPI Loopback)");
+                ui.label(
+                    RichText::new(format!(
+                        "Audio Source: {} — Angel Vision NEVER opens your microphone or types your speech into VRChat chat.",
+                        out_dev
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "Note: If your own voice still appears in Audio Hearing, check that Voicemod 'Hear Myself' or Windows 'Listen to this device' / headset sidetone isn't playing your mic back into your headset earphones.",
+                    )
+                    .size(10.5)
+                    .color(SEV_WARNING),
+                );
+                return;
+            }
             ui.horizontal(|ui| {
                 theme::status_dot(
                     ui,
@@ -1410,45 +1459,47 @@ fn render_whisper_models_tab(ui: &mut Ui, snap: &Snapshot, engine: &SentinelEngi
                     }
                 });
 
-            ui.label(RichText::new("Microphone:").size(10.5).color(TEXT_MUTED));
-            let cur_mic_name = snap
-                .audio_input_devices
-                .iter()
-                .find(|d| d.id == s.chatbox.stt_mic_device_id)
-                .map(|d| theme::truncate_ellipsis(&d.name, 26))
-                .unwrap_or_else(|| "Windows Default Mic".to_string());
-            egui::ComboBox::from_id_salt("wasapi_mic_combo")
-                .width(180.0)
-                .selected_text(cur_mic_name)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(
-                            &mut s.chatbox.stt_mic_device_id,
-                            String::new(),
-                            "Windows Default Mic",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    for d in &snap.audio_input_devices {
-                        let lbl = if d.is_default {
-                            format!("{} (Default)", d.name)
-                        } else {
-                            d.name.clone()
-                        };
+            if s.chatbox.allow_mic_capture {
+                ui.label(RichText::new("Microphone:").size(10.5).color(TEXT_MUTED));
+                let cur_mic_name = snap
+                    .audio_input_devices
+                    .iter()
+                    .find(|d| d.id == s.chatbox.stt_mic_device_id)
+                    .map(|d| theme::truncate_ellipsis(&d.name, 26))
+                    .unwrap_or_else(|| "Windows Default Mic".to_string());
+                egui::ComboBox::from_id_salt("wasapi_mic_combo")
+                    .width(180.0)
+                    .selected_text(cur_mic_name)
+                    .show_ui(ui, |ui| {
                         if ui
                             .selectable_value(
                                 &mut s.chatbox.stt_mic_device_id,
-                                d.id.clone(),
-                                lbl,
+                                String::new(),
+                                "Windows Default Mic",
                             )
                             .changed()
                         {
                             changed = true;
                         }
-                    }
-                });
+                        for d in &snap.audio_input_devices {
+                            let lbl = if d.is_default {
+                                format!("{} (Default)", d.name)
+                            } else {
+                                d.name.clone()
+                            };
+                            if ui
+                                .selectable_value(
+                                    &mut s.chatbox.stt_mic_device_id,
+                                    d.id.clone(),
+                                    lbl,
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+            }
 
             if ui.small_button("Rescan Audio Devices").clicked() {
                 engine.refresh_audio_devices();

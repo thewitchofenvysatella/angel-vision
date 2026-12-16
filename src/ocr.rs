@@ -73,6 +73,7 @@ impl OcrWorkerHandle {
         }
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut ch) = guard.take() {
+                crate::win32::kill_process_tree(ch.id());
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
@@ -469,6 +470,7 @@ fn spawn_ocr_worker(
                 return None;
             }
         };
+        let _ = crate::win32::attach_child_to_kill_job(&child);
 
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;

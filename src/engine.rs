@@ -5673,14 +5673,18 @@ impl SentinelEngine {
         }
 
         // One-time safety reset so previously persisted mic->chatbox settings do not unexpectedly
-        // transcribe and send the user's microphone audio into VRChat chat when they only want game audio hearing.
-        if db.get_meta_flag("reset_accidental_mic_osc_v1").is_none() {
-            if settings.chatbox.stt_mic_enabled || settings.chatbox.stt_auto_send_mic_osc {
+        // capture or transcribe the user's microphone into VRChat chat when they only want game audio hearing.
+        if db.get_meta_flag("disable_mic_capture_v2").is_none() {
+            if settings.chatbox.allow_mic_capture
+                || settings.chatbox.stt_mic_enabled
+                || settings.chatbox.stt_auto_send_mic_osc
+            {
+                settings.chatbox.allow_mic_capture = false;
                 settings.chatbox.stt_mic_enabled = false;
                 settings.chatbox.stt_auto_send_mic_osc = false;
                 let _ = db.save_settings(&settings);
             }
-            let _ = db.set_meta_flag("reset_accidental_mic_osc_v1", "\"done\"");
+            let _ = db.set_meta_flag("disable_mic_capture_v2", "\"done\"");
         }
 
         // One-time migration to gentle VRChat API limits so we NEVER hammer the user's VRChat account
@@ -5746,7 +5750,10 @@ impl SentinelEngine {
         let mut ocr_hub = OcrHub::new();
         if auto_import_legacy {
             let scfg = speech_cfg_from_settings(&settings);
-            if settings.chatbox.stt_mic_enabled && settings.chatbox.stt_auto_send_mic_osc {
+            if settings.chatbox.allow_mic_capture
+                && settings.chatbox.stt_mic_enabled
+                && settings.chatbox.stt_auto_send_mic_osc
+            {
                 speech_hub.start_mic(&scfg);
             }
             if settings.chatbox.stt_speaker_enabled {
@@ -8416,6 +8423,10 @@ impl SentinelEngine {
             && core.process.vrchat_running
             && !next.osc_target_host.trim().is_empty();
         let mut next_eff = next.clone();
+        if !next_eff.chatbox.allow_mic_capture {
+            next_eff.chatbox.stt_mic_enabled = false;
+            next_eff.chatbox.stt_auto_send_mic_osc = false;
+        }
         if next_eff.remote_web_enabled && next_eff.remote_web_token.trim().is_empty() {
             next_eff.remote_web_token = Uuid::new_v4().simple().to_string();
         }
@@ -8456,12 +8467,16 @@ impl SentinelEngine {
                 }
             }
         }
-        let scfg = speech_cfg_from_settings(&next);
-        if mic_changed {
-            if next.chatbox.stt_mic_enabled {
+        let scfg = speech_cfg_from_settings(&next_eff);
+        if !next_eff.chatbox.allow_mic_capture {
+            core.speech_hub.stop_mic();
+            core.speech_mic_hypothesis.clear();
+        } else if mic_changed {
+            if next_eff.chatbox.stt_mic_enabled {
                 core.speech_hub.start_mic(&scfg);
             } else {
                 core.speech_hub.stop_mic();
+                core.speech_mic_hypothesis.clear();
             }
         }
         if speaker_changed {
@@ -8826,6 +8841,19 @@ impl SentinelEngine {
 
     pub fn set_speech_mic_active(&self, enable: bool) {
         let mut core = self.core.lock().unwrap();
+        if enable && !core.settings.chatbox.allow_mic_capture {
+            core.settings.chatbox.stt_mic_enabled = false;
+            core.settings.chatbox.stt_auto_send_mic_osc = false;
+            core.speech_hub.stop_mic();
+            core.speech_mic_hypothesis.clear();
+            let s_clone = core.settings.clone();
+            let _ = core.db.save_settings(&s_clone);
+            core.status_message = Some(
+                "Microphone capture is locked OFF (Game Audio Only). Unlock in Settings if needed."
+                    .to_string(),
+            );
+            return;
+        }
         core.settings.chatbox.stt_mic_enabled = enable;
         let s_clone = core.settings.clone();
         let _ = core.db.save_settings(&s_clone);
@@ -8845,6 +8873,33 @@ impl SentinelEngine {
             core.speech_mic_hypothesis.clear();
             core.status_message = Some("Stopped Microphone Dictation".to_string());
         }
+    }
+
+    pub fn stop_all_audio_capture(&self) {
+        let mut core = self.core.lock().unwrap();
+        core.settings.chatbox.stt_mic_enabled = false;
+        core.settings.chatbox.stt_auto_send_mic_osc = false;
+        core.settings.chatbox.stt_speaker_enabled = false;
+        core.speech_hub.stop_mic();
+        core.speech_hub.stop_speaker();
+        core.speech_mic_hypothesis.clear();
+        core.speech_speaker_hypothesis.clear();
+        let s_clone = core.settings.clone();
+        let _ = core.db.save_settings(&s_clone);
+        core.status_message =
+            Some("Stopped ALL audio capture (Speaker Hearing & Mic off).".to_string());
+    }
+
+    /// Terminates all spawned background workers cleanly when Angel Vision exits.
+    pub fn shutdown(&self) {
+        let mut core = self.core.lock().unwrap();
+        core.speech_hub.stop_mic();
+        core.speech_hub.stop_speaker();
+        core.ocr_hub.stop();
+        if let Some(old) = core.osc_listener.take() {
+            old.stop();
+        }
+        core.osc_rx = None;
     }
 
     pub fn set_speech_speaker_active(&self, enable: bool) {
@@ -8890,8 +8945,10 @@ impl SentinelEngine {
                 if core.speech_hub.is_speaker_running() {
                     core.speech_hub.start_speaker(&scfg);
                 }
-                if core.speech_hub.is_mic_running() {
+                if core.settings.chatbox.allow_mic_capture && core.speech_hub.is_mic_running() {
                     core.speech_hub.start_mic(&scfg);
+                } else {
+                    core.speech_hub.stop_mic();
                 }
                 core.status_message = Some(format!(
                     "Whisper model '{}' installed and activated!",
@@ -8916,8 +8973,10 @@ impl SentinelEngine {
         if core.speech_hub.is_speaker_running() {
             core.speech_hub.start_speaker(&scfg);
         }
-        if core.speech_hub.is_mic_running() {
+        if core.settings.chatbox.allow_mic_capture && core.speech_hub.is_mic_running() {
             core.speech_hub.start_mic(&scfg);
+        } else {
+            core.speech_hub.stop_mic();
         }
         core.status_message = Some(format!("Switched voice engine to Whisper '{}'", model_id));
     }

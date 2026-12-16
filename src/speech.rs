@@ -685,6 +685,7 @@ impl SpeechWorkerHandle {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut ch) = guard.take() {
+                crate::win32::kill_process_tree(ch.id());
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
@@ -890,6 +891,7 @@ fn spawn_speech_subprocess(
                 return None;
             }
         };
+        let _ = crate::win32::attach_child_to_kill_job(&child);
 
         let stdout = child.stdout.take()?;
         let stderr = child.stderr.take();
@@ -1056,6 +1058,7 @@ public class WhisperWasapiEngine {{
             if (!string.IsNullOrWhiteSpace(deviceId)) {{
                 if (en.GetDevice(deviceId, out dev) != 0) {{ dev = null; }}
             }}
+            if (dev == null && en.GetDefaultAudioEndpoint(dataFlow, 0, out dev) != 0) {{ dev = null; }}
             if (dev == null && en.GetDefaultAudioEndpoint(dataFlow, 1, out dev) != 0) {{
                 Console.Out.WriteLine("STATUS|Failed to open WASAPI audio device");
                 Console.Out.Flush();
@@ -1423,8 +1426,9 @@ public class WasapiLoopbackStream : Stream {{
     private void PumpLoop() {{
         try {{
             var en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
-            IMMDevice dev;
-            if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0) {{ _running = false; _queue.CompleteAdding(); return; }}
+            IMMDevice dev = null;
+            if (en.GetDefaultAudioEndpoint(0, 0, out dev) != 0) {{ dev = null; }}
+            if (dev == null && en.GetDefaultAudioEndpoint(0, 1, out dev) != 0) {{ _running = false; _queue.CompleteAdding(); return; }}
             var iidClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
             object objClient;
             if (dev.Activate(ref iidClient, 23, IntPtr.Zero, out objClient) != 0) {{ _running = false; _queue.CompleteAdding(); return; }}

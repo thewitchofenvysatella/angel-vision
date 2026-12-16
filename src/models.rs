@@ -1696,6 +1696,8 @@ pub struct ChatboxSettings {
     #[serde(default = "default_true")]
     pub osc_chatbox_immediate: bool,
     #[serde(default)]
+    pub allow_mic_capture: bool,
+    #[serde(default)]
     pub stt_mic_enabled: bool,
     #[serde(default)]
     pub stt_speaker_enabled: bool,
@@ -1821,6 +1823,7 @@ impl Default for ChatboxSettings {
         Self {
             osc_chatbox_send_sfx: true,
             osc_chatbox_immediate: true,
+            allow_mic_capture: false,
             stt_mic_enabled: false,
             stt_speaker_enabled: false,
             stt_auto_send_mic_osc: false,

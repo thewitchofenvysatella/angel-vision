@@ -857,3 +857,74 @@ pub fn simulate_hotkey_press(combo: &str) -> Result<String, String> {
         Err("Voicemod hotkey SendInput simulation is only supported on Windows.".to_string())
     }
 }
+
+/// Assigns a spawned child process into a Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the OS automatically terminates it
+/// (and any grandchildren like `whisper-cli.exe`) if Angel Vision exits or crashes.
+pub fn attach_child_to_kill_job(child: &std::process::Child) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        struct JobHolder(isize);
+        static KILL_JOB: OnceLock<Option<JobHolder>> = OnceLock::new();
+
+        let holder = KILL_JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                return None;
+            }
+            Some(JobHolder(job as isize))
+        });
+
+        if let Some(h) = holder {
+            let child_h = child.as_raw_handle() as HANDLE;
+            let ok = unsafe { AssignProcessToJobObject(h.0 as HANDLE, child_h) };
+            return ok != 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        false
+    }
+}
+
+/// Force-kills a spawned worker process and any subprocesses it launched (`whisper-cli.exe`, etc.).
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}

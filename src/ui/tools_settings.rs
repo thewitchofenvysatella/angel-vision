@@ -1448,7 +1448,14 @@ pub fn render_settings_view(
                     .changed();
                 changed |= ui.checkbox(&mut s.ui_compact_cards, "Compact Lobby Cards (Dense high-speed layout)").changed();
                 changed |= ui.checkbox(&mut s.show_friends_sidebar, "Show Right-Side Friends Panel").changed();
-                changed |= ui.checkbox(&mut s.streamer_mode_enabled, "Streamer Privacy Mode (Masks usernames, IDs, and world names as xx***)").changed();
+                changed |= ui
+                    .checkbox(
+                        &mut s.chatbox.allow_mic_capture,
+                        "Unlock Optional Microphone Dictation -> Chatbox (Off by Default; keep unchecked to hear game audio only)",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut s.streamer_mode_enabled, "Streamer Privacy Mode (Masks usernames, IDs, and world names as xx***)").changed();
                 changed |= ui
                     .checkbox(
                         &mut s.global_hotkeys_enabled,
