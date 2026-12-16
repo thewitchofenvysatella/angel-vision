@@ -181,6 +181,30 @@ pub fn render_moderation_chat(
             {
                 overlay_state.show_instance_mod_hud = !overlay_state.show_instance_mod_hud;
             }
+            if theme::pill_toggle_button(
+                ui,
+                if snap.settings.rule_hotkey_sfx_enabled {
+                    "Voicemod Rule SFX: ON"
+                } else {
+                    "Voicemod Rule SFX: OFF"
+                },
+                snap.settings.rule_hotkey_sfx_enabled,
+                SEV_TRUSTED,
+            )
+            .on_hover_text("Toggle automatic Voicemod keyboard hotkey trigger when a rule is broken (also configurable at top of Settings)")
+            .clicked()
+            {
+                let mut s = snap.settings.clone();
+                s.rule_hotkey_sfx_enabled = !s.rule_hotkey_sfx_enabled;
+                engine.update_settings(s);
+            }
+            if ui
+                .small_button(format!("🔊 Play Voicemod SFX ({})", snap.settings.rule_hotkey_sfx_combo))
+                .on_hover_text("Manually trigger your configured Voicemod soundboard hotkey right now")
+                .clicked()
+            {
+                engine.test_voicemod_hotkey_now(None);
+            }
         },
     );
     ui.add_space(6.0);
@@ -1283,6 +1307,117 @@ pub fn render_settings_view(
             });
 
             ui.add_space(6.0);
+            // Voicemod / Soundboard Simulated Hotkey Trigger (On Rule Break or Manual Trigger)
+            theme::highlighted_card_frame(
+                if s.rule_hotkey_sfx_enabled { ACCENT_PURPLE } else { crate::theme::BORDER_SUBTLE },
+                BG_CARD_ALT,
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Voicemod / In-Game Soundboard Hotkey Trigger (Manual or On Rule Break)")
+                            .strong()
+                            .color(ACCENT_PURPLE),
+                    );
+                    theme::badge_pill(
+                        ui,
+                        if s.rule_hotkey_sfx_enabled { "AUTO ON RULE BREAK: ON" } else { "AUTO ON RULE BREAK: OFF" },
+                        if s.rule_hotkey_sfx_enabled { SEV_TRUSTED } else { TEXT_DIM },
+                    );
+                });
+                changed |= ui
+                    .checkbox(
+                        &mut s.rule_hotkey_sfx_enabled,
+                        "Simulate keyboard button / hotkey press to play Voicemod SFX automatically when a rule is broken",
+                    )
+                    .changed();
+
+                if state.capturing_sfx_hotkey {
+                    if let Some(captured) = capture_egui_hotkey(ui.ctx()) {
+                        s.rule_hotkey_sfx_combo = captured;
+                        state.capturing_sfx_hotkey = false;
+                        changed = true;
+                    }
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Hotkey:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut s.rule_hotkey_sfx_combo)
+                                .desired_width(135.0)
+                                .hint_text("e.g. Ctrl+Alt+F9"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    match crate::win32::parse_hotkey_combo(&s.rule_hotkey_sfx_combo) {
+                        Ok(p) => theme::badge_pill(ui, &format!("Valid: {}", p.canonical), SEV_TRUSTED),
+                        Err(e) => theme::badge_pill(ui, &e, SEV_CRITICAL),
+                    }
+                    if theme::pill_toggle_button(
+                        ui,
+                        if state.capturing_sfx_hotkey {
+                            "Press Any Key Now..."
+                        } else {
+                            "Capture Key"
+                        },
+                        state.capturing_sfx_hotkey,
+                        ACCENT_CYAN,
+                    )
+                    .clicked()
+                    {
+                        state.capturing_sfx_hotkey = !state.capturing_sfx_hotkey;
+                    }
+                    if ui
+                        .small_button("🔊 Play Voicemod SFX Now")
+                        .on_hover_text("Simulates pressing this hotkey right now so Voicemod plays your soundboard SFX")
+                        .clicked()
+                    {
+                        engine.test_voicemod_hotkey_now(Some(&s.rule_hotkey_sfx_combo));
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Quick Keys:").size(10.0).color(TEXT_DIM));
+                    for preset in ["F8", "F9", "F10", "F11", "F12", "Ctrl+Alt+F9", "Numpad1", "Numpad2", "Pause"] {
+                        if ui.small_button(preset).clicked() {
+                            s.rule_hotkey_sfx_combo = preset.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .checkbox(&mut s.rule_hotkey_sfx_on_chat_rules, "Trigger on Chat / OCR / Voice Rules")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut s.rule_hotkey_sfx_on_join_rules, "Trigger on Join / Account AutoMod Rules")
+                        .changed();
+                    ui.label("Cooldown:");
+                    let mut cd = s.rule_hotkey_sfx_cooldown_secs.clamp(2, 120) as i32;
+                    if ui.add(egui::Slider::new(&mut cd, 2..=120).suffix("s")).changed() {
+                        s.rule_hotkey_sfx_cooldown_secs = cd as u64;
+                        changed = true;
+                    }
+                });
+                if let Some((ts, key_str, reason)) = &snap.last_sfx_hotkey_event {
+                    ui.label(
+                        RichText::new(format!(
+                            "Last SFX Key Fired ({}): {} — {}",
+                            fmt_rel_ago(*ts),
+                            key_str,
+                            reason
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_CYAN),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
             // General, Display & UI Scale
             theme::card_frame().show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
@@ -1678,117 +1813,6 @@ pub fn render_settings_view(
                         .hint_text("https://discord.com/api/webhooks/..."),
                 )
                 .changed();
-        });
-
-        ui.add_space(6.0);
-        // Voicemod / Soundboard Simulated Hotkey Trigger on Rule Break
-        theme::highlighted_card_frame(
-            if s.rule_hotkey_sfx_enabled { ACCENT_PURPLE } else { crate::theme::BORDER_SUBTLE },
-            BG_CARD_ALT,
-        )
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Voicemod / In-Game Soundboard Hotkey Trigger (On Rule Break)")
-                        .strong()
-                        .color(ACCENT_PURPLE),
-                );
-                theme::badge_pill(
-                    ui,
-                    if s.rule_hotkey_sfx_enabled { "ENABLED" } else { "OFF" },
-                    if s.rule_hotkey_sfx_enabled { SEV_TRUSTED } else { TEXT_DIM },
-                );
-            });
-            changed |= ui
-                .checkbox(
-                    &mut s.rule_hotkey_sfx_enabled,
-                    "Simulate keyboard button / hotkey press to play Voicemod SFX when a rule is broken",
-                )
-                .changed();
-
-            if state.capturing_sfx_hotkey {
-                if let Some(captured) = capture_egui_hotkey(ui.ctx()) {
-                    s.rule_hotkey_sfx_combo = captured;
-                    state.capturing_sfx_hotkey = false;
-                    changed = true;
-                }
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Hotkey:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut s.rule_hotkey_sfx_combo)
-                            .desired_width(135.0)
-                            .hint_text("e.g. Ctrl+Alt+F9"),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                match crate::win32::parse_hotkey_combo(&s.rule_hotkey_sfx_combo) {
-                    Ok(p) => theme::badge_pill(ui, &format!("Valid: {}", p.canonical), SEV_TRUSTED),
-                    Err(e) => theme::badge_pill(ui, &e, SEV_CRITICAL),
-                }
-                if theme::pill_toggle_button(
-                    ui,
-                    if state.capturing_sfx_hotkey {
-                        "Press Any Key Now (Esc cancel)..."
-                    } else {
-                        "Capture Key"
-                    },
-                    state.capturing_sfx_hotkey,
-                    ACCENT_CYAN,
-                )
-                .clicked()
-                {
-                    state.capturing_sfx_hotkey = !state.capturing_sfx_hotkey;
-                }
-                if ui
-                    .small_button("Test Hotkey Now")
-                    .on_hover_text("Simulates pressing this hotkey once now so you can verify Voicemod plays your sound effect")
-                    .clicked()
-                {
-                    engine.test_voicemod_hotkey_now(Some(&s.rule_hotkey_sfx_combo));
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Quick Keys:").size(10.0).color(TEXT_DIM));
-                for preset in ["F8", "F9", "F10", "F11", "F12", "Ctrl+Alt+F9", "Numpad1", "Numpad2", "Pause"] {
-                    if ui.small_button(preset).clicked() {
-                        s.rule_hotkey_sfx_combo = preset.to_string();
-                        changed = true;
-                    }
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                changed |= ui
-                    .checkbox(&mut s.rule_hotkey_sfx_on_chat_rules, "Trigger on Chat / OCR / Voice Rules")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut s.rule_hotkey_sfx_on_join_rules, "Trigger on Join / Account AutoMod Rules")
-                    .changed();
-                ui.label("Cooldown:");
-                let mut cd = s.rule_hotkey_sfx_cooldown_secs.clamp(2, 120) as i32;
-                if ui.add(egui::Slider::new(&mut cd, 2..=120).suffix("s")).changed() {
-                    s.rule_hotkey_sfx_cooldown_secs = cd as u64;
-                    changed = true;
-                }
-            });
-            if let Some((ts, key_str, reason)) = &snap.last_sfx_hotkey_event {
-                ui.label(
-                    RichText::new(format!(
-                        "Last SFX Key Fired ({}): {} — {}",
-                        fmt_rel_ago(*ts),
-                        key_str,
-                        reason
-                    ))
-                    .size(10.5)
-                    .color(ACCENT_CYAN),
-                );
-            }
         });
 
         ui.add_space(6.0);

@@ -2551,6 +2551,13 @@ fn render_lang_mod_queue_hud(
                 }
                 if !passthrough {
                     ui.checkbox(&mut state.lang_queue_show_acked, "Show Acked");
+                    if ui
+                        .small_button(format!("🔊 SFX ({})", snap.settings.rule_hotkey_sfx_combo))
+                        .on_hover_text("Trigger configured Voicemod SFX hotkey right now")
+                        .clicked()
+                    {
+                        engine.test_voicemod_hotkey_now(None);
+                    }
                     if pending_cnt > 0 && ui.small_button("Ack All Pending").clicked() {
                         let ids: Vec<String> = snap
                             .keyword_mod_hits

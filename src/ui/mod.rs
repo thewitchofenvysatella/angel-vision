@@ -537,9 +537,20 @@ impl SentinelApp {
                             self.engine.update_settings(s.clone());
                         }
 
-                        // 3. + Instance Builder
+                        // 3. + Instance Builder & 1-Click Voicemod SFX
                         if ui.small_button("+ Instance").on_hover_text("Create New VRChat Instance").clicked() {
                             self.new_instance_dialog.open = true;
+                        }
+                        if ui
+                            .small_button("🔊 SFX")
+                            .on_hover_text(format!(
+                                "Press Voicemod SFX hotkey ({}) manually right now (rule auto-trigger: {})",
+                                s.rule_hotkey_sfx_combo,
+                                if s.rule_hotkey_sfx_enabled { "ON" } else { "OFF" }
+                            ))
+                            .clicked()
+                        {
+                            self.engine.test_voicemod_hotkey_now(None);
                         }
 
                         // 4. Unified Overlays & HUDs Dropdown (replaces 6 cluttered buttons!)
