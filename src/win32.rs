@@ -34,10 +34,10 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsHungAppWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
-        GWL_EXSTYLE, LWA_ALPHA, MB_ICONEXCLAMATION, MB_OK, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        IsHungAppWindow, IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW,
+        SetWindowPos, GWL_EXSTYLE, LWA_ALPHA, MB_ICONEXCLAMATION, MB_OK, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     #[link(name = "kernel32")]
@@ -307,15 +307,38 @@ mod imp {
             return false;
         }
         unsafe {
-            let mut finder = HudFindCtx {
-                self_pid: GetCurrentProcessId(),
-                target_title: window_title.to_string(),
-                found_hwnd: std::ptr::null_mut(),
-            };
-            EnumWindows(Some(enum_self_hud_cb), &mut finder as *mut _ as isize);
-            let hwnd = finder.found_hwnd;
+            static HWND_CACHE: OnceLock<Mutex<HashMap<String, isize>>> = OnceLock::new();
+            let hwnd_cache = HWND_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut hwnd: HWND = std::ptr::null_mut();
+            if let Ok(guard) = hwnd_cache.lock() {
+                if let Some(&raw) = guard.get(window_title) {
+                    let cand = raw as HWND;
+                    if !cand.is_null() && IsWindow(cand) != 0 {
+                        let mut buf = [0u16; 256];
+                        let len = GetWindowTextW(cand, buf.as_mut_ptr(), buf.len() as i32);
+                        if len > 0 {
+                            let cur_title = OsString::from_wide(&buf[..len as usize]).to_string_lossy().to_string();
+                            if cur_title == window_title {
+                                hwnd = cand;
+                            }
+                        }
+                    }
+                }
+            }
             if hwnd.is_null() {
-                return false;
+                let mut finder = HudFindCtx {
+                    self_pid: GetCurrentProcessId(),
+                    target_title: window_title.to_string(),
+                    found_hwnd: std::ptr::null_mut(),
+                };
+                EnumWindows(Some(enum_self_hud_cb), &mut finder as *mut _ as isize);
+                hwnd = finder.found_hwnd;
+                if hwnd.is_null() {
+                    return false;
+                }
+                if let Ok(mut guard) = hwnd_cache.lock() {
+                    guard.insert(window_title.to_string(), hwnd as isize);
+                }
             }
 
             let mut rc = RECT {
@@ -1059,5 +1082,90 @@ pub fn kill_process_tree(pid: u32) {
     #[cfg(not(windows))]
     {
         let _ = pid;
+    }
+}
+
+/// Process-lifetime handle guard preventing duplicate simultaneous desktop launches
+/// from contending over SQLite locks and VRChat rate limits.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Acquires a named OS single-instance mutex; if another instance is already running,
+/// brings its main window to the foreground and returns `None`.
+pub fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM,
+        };
+        use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+
+        let wide: Vec<u16> = std::ffi::OsStr::new(mutex_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if h.is_null() {
+                return Some(SingleInstanceGuard {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                struct FocusCtx {
+                    self_pid: u32,
+                }
+                unsafe extern "system" fn focus_existing_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+                    let ctx = &*(lparam as *const FocusCtx);
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid == ctx.self_pid || IsWindowVisible(hwnd) == 0 {
+                        return 1;
+                    }
+                    let mut buf = [0u16; 128];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 {
+                        let t = OsString::from_wide(&buf[..len as usize]).to_string_lossy().to_string();
+                        if t == "Angel Vision" {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                            return 0;
+                        }
+                    }
+                    1
+                }
+                let ctx = FocusCtx {
+                    self_pid: GetCurrentProcessId(),
+                };
+                EnumWindows(Some(focus_existing_cb), &ctx as *const _ as isize);
+                return None;
+            }
+            Some(SingleInstanceGuard { handle: h })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mutex_name;
+        Some(SingleInstanceGuard {})
     }
 }

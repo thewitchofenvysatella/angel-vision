@@ -1318,7 +1318,16 @@ pub fn render_player_modal(
                                 theme::badge_pill(ui, tr, trust_rank_color(Some(tr)));
                             }
                             if let Some(pn) = prof_pronouns.filter(|s| !s.trim().is_empty()) {
-                                theme::badge_pill(ui, &format!("Pronouns: {}", pn.trim()), ACCENT_CYAN);
+                                let pn_finding = crate::detection::scan_pronouns_concerning(
+                                    Some(pn),
+                                    &snap.settings.flagged_pronoun_keywords,
+                                );
+                                let (pn_txt, pn_col) = if let Some(f) = pn_finding {
+                                    (format!("⚠ Pronouns: {} ({})", pn.trim(), f.reason), theme::sev_color(f.severity))
+                                } else {
+                                    (format!("Pronouns: {}", pn.trim()), ACCENT_CYAN)
+                                };
+                                theme::badge_pill(ui, &pn_txt, pn_col);
                             }
                             if let Some(p) = live_match {
                                 if let Some(age) = p.account_age_days {
@@ -1363,7 +1372,21 @@ pub fn render_player_modal(
                             });
                         }
                         if let Some(sd) = prof_status.filter(|s| !s.trim().is_empty()) {
-                            ui.label(RichText::new(format!("Status: {}", sd)).size(11.2).color(ACCENT_CYAN));
+                            let st_finding = crate::detection::scan_status_concerning(
+                                prof_status,
+                                Some(sd),
+                                &snap.settings.flagged_status_keywords,
+                            );
+                            if let Some(f) = st_finding {
+                                ui.label(
+                                    RichText::new(format!("⚠ Status ({}): {}", f.reason, sd))
+                                        .size(11.2)
+                                        .strong()
+                                        .color(theme::sev_color(f.severity)),
+                                );
+                            } else {
+                                ui.label(RichText::new(format!("Status: {}", sd)).size(11.2).color(ACCENT_CYAN));
+                            }
                         }
                         if let Some(b) = prof_bio.filter(|s| !s.trim().is_empty()) {
                             ui.label(RichText::new(b).size(10.8).color(TEXT_MUTED));

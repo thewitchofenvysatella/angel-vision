@@ -653,24 +653,307 @@ pub fn detect_mixed_script_name(display_name: &str) -> Option<Vec<&'static str>>
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileFieldFinding {
+    pub field: &'static str,
+    pub reason: String,
+    pub severity: Severity,
+    pub snippet: String,
+}
+
+const MAX_PRONOUN_TOTAL_LEN: usize = 80;
+const MAX_PRONOUN_SEGMENTS: usize = 6;
+
+const PRONOUN_TOKENS: &[&str] = &[
+    "she", "her", "hers", "herself",
+    "he", "him", "his", "himself",
+    "they", "them", "their", "theirs", "themself", "themselves",
+    "it", "its", "itself",
+    "one", "ones", "oneself",
+    "ae", "aer", "aers", "aerself",
+    "ey", "em", "eir", "eirs", "emself", "eyself",
+    "e", "es",
+    "fae", "faer", "faers", "faeself",
+    "xe", "xem", "xyr", "xyrs", "xemself", "xir", "xirs", "xis", "xeself",
+    "ze", "zie", "zir", "zirs", "zirself", "hir", "hirs", "hirself",
+    "zem", "zes", "zeself", "zhe", "zher", "zhers",
+    "co", "cos", "coself",
+    "hu", "hum", "hus", "humself",
+    "ne", "nem", "nir", "nirs", "nemself", "nis",
+    "per", "pers", "perself",
+    "thon", "thons", "thonself",
+    "ve", "ver", "vers", "verself", "vis",
+    "vi", "vir", "virs", "vim", "vims",
+    "ki", "kin", "kins",
+    "any", "all", "ask", "none", "name", "names", "null", "nil",
+    "mirror", "pronoun", "pronouns", "neopronouns",
+];
+
+const ABUSE_SUBSTRINGS: &[&str] = &[
+    "killyourself", "killyourselves", "killurself", "killyaself",
+    "gokillyourself", "kysnow", "neckyourself", "neckurself",
+    "hangyourself", "hangurself", "endyourself", "endurlife",
+    "slityourwrist", "slittyourwrist", "drinkbleach", "godie", "godrown",
+    "ropeyourself", "zoophile", "pedophile", "pedo", "loli", "shota",
+];
+
+const ABUSE_TOKENS: &[&str] = &["kys", "kms", "kysw", "csam"];
+
+fn pronoun_token_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| PRONOUN_TOKENS.iter().copied().collect())
+}
+
+/// Reverses VRChat profile API lookalike punctuation (`․` -> `.`, `⁄` -> `/`,
+/// `˸` -> `:`, `＠` -> `@`), strips zero-width chars, and folds fullwidth ASCII.
+pub fn normalize_vrc_profile_text(raw: &str) -> String {
+    let stripped = invisible_re().replace_all(raw, "");
+    let replaced: String = stripped
+        .chars()
+        .map(|ch| match ch {
+            '\u{2024}' | '\u{FF0E}' => '.',
+            '\u{2044}' | '\u{2215}' | '\u{FF0F}' => '/',
+            '\u{02F8}' | '\u{A789}' | '\u{FF1A}' => ':',
+            '\u{FF20}' => '@',
+            '\u{037E}' | '\u{FF1B}' => ';',
+            '\u{201A}' | '\u{FF0C}' => ',',
+            '\u{01C3}' | '\u{FF01}' => '!',
+            '\u{2217}' | '\u{FF0A}' => '*',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{3000}' => ' ',
+            c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
+                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+            }
+            other => map_homoglyph(other),
+        })
+        .collect();
+    replaced
+}
+
+fn leet_fold_alpha(s: &str) -> String {
+    s.chars()
+        .map(|c| c.to_ascii_lowercase())
+        .map(|c| match c {
+            '0' => 'o',
+            '1' | '!' | '|' => 'i',
+            '3' => 'e',
+            '4' | '@' => 'a',
+            '5' | '$' => 's',
+            '7' => 't',
+            other => other,
+        })
+        .filter(|c| c.is_ascii_lowercase())
+        .collect()
+}
+
+fn alpha_word_tokens(lower: &str) -> Vec<String> {
+    lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn contains_link_or_invite(normalized: &str) -> bool {
+    let lower = normalized.to_lowercase();
+    const MARKERS: [&str; 6] = [
+        "http://",
+        "https://",
+        "www.",
+        "discord.gg",
+        "discord.com/invite",
+        "t.me/",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    const TLDS: [&str; 7] = [".com", ".net", ".org", ".gg", ".io", ".xyz", ".me"];
+    for tld in TLDS {
+        let mut rest = lower.as_str();
+        while let Some(at) = rest.find(tld) {
+            let (before, after) = (&rest[..at], &rest[at + tld.len()..]);
+            let has_label = before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+            let boundary_after = after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            if has_label && boundary_after {
+                return true;
+            }
+            rest = &rest[at + tld.len()..];
+        }
+    }
+    false
+}
+
+fn matches_keyword_or_domain(norm_lower: &str, collapsed_lower: &str, keyword: &str) -> bool {
+    let norm_kw = normalize_vrc_profile_text(keyword).trim().to_lowercase();
+    if norm_kw.is_empty() {
+        return false;
+    }
+    let clean_kw: String = norm_kw.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean_kw.len() < 3 {
+        return false;
+    }
+    // Domain / path / compound tokens match whitespace-collapsed text reliably (e.g. `hexed . cc`).
+    if norm_kw.contains('.') || norm_kw.contains('/') || norm_kw.contains(' ') || clean_kw.len() >= 5 {
+        if collapsed_lower.contains(&clean_kw) || norm_lower.contains(&norm_kw) {
+            return true;
+        }
+    }
+    // Short 3-4 letter keywords match on token/punctuation boundaries to prevent false positives.
+    norm_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '/' && c != '.')
+        .any(|tok| tok == norm_kw)
+        || alpha_word_tokens(norm_lower).iter().any(|tok| tok == &clean_kw)
+}
+
+pub fn scan_pronouns_concerning(
+    pronouns: Option<&str>,
+    custom_keywords: &[String],
+) -> Option<ProfileFieldFinding> {
+    let raw = pronouns?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm = normalize_vrc_profile_text(raw);
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let collapsed: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let snippet: String = trimmed.chars().take(64).collect();
+
+    // 1. Self-harm / severe abuse always flags — even alongside genuine pronouns (`she/kys`).
+    let folded = leet_fold_alpha(trimmed);
+    let tokens = alpha_word_tokens(&lower);
+    if ABUSE_SUBSTRINGS.iter().any(|bad| folded.contains(bad))
+        || tokens.iter().any(|t| ABUSE_TOKENS.contains(&t.as_str()))
+    {
+        return Some(ProfileFieldFinding {
+            field: "pronouns",
+            reason: "Abusive or self-harm content in pronouns".to_string(),
+            severity: Severity::Critical,
+            snippet,
+        });
+    }
+
+    // 2. User/default deny-list keywords (handles slurs, crasher references, troll sets).
+    for kw in custom_keywords {
+        if matches_keyword_or_domain(&lower, &collapsed, kw) {
+            return Some(ProfileFieldFinding {
+                field: "pronouns",
+                reason: format!("Flagged pronoun keyword: \"{}\"", kw.trim()),
+                severity: Severity::High,
+                snippet,
+            });
+        }
+    }
+
+    // 3. Links / invites don't belong in pronouns.
+    if contains_link_or_invite(trimmed) {
+        return Some(ProfileFieldFinding {
+            field: "pronouns",
+            reason: "Contains external link or invite".to_string(),
+            severity: Severity::Warning,
+            snippet,
+        });
+    }
+
+    // 4. Genuine pronoun token present -> accept extra playful words (`she/her puppy`).
+    if tokens.iter().any(|t| pronoun_token_set().contains(t.as_str())) {
+        return None;
+    }
+
+    // 5. No recognized pronoun token -> flag abnormal length / segments.
+    if trimmed.chars().count() > MAX_PRONOUN_TOTAL_LEN {
+        return Some(ProfileFieldFinding {
+            field: "pronouns",
+            reason: "Unusually long text in pronouns field".to_string(),
+            severity: Severity::Warning,
+            snippet,
+        });
+    }
+    let segments = trimmed
+        .split(['/', '\\', ',', '&', '|'])
+        .filter(|s| !s.trim().is_empty())
+        .count();
+    if segments > MAX_PRONOUN_SEGMENTS {
+        return Some(ProfileFieldFinding {
+            field: "pronouns",
+            reason: format!("Abnormal pronoun segment count ({})", segments),
+            severity: Severity::Warning,
+            snippet,
+        });
+    }
+    None
+}
+
+pub fn scan_status_concerning(
+    _status: Option<&str>,
+    status_description: Option<&str>,
+    custom_keywords: &[String],
+) -> Option<ProfileFieldFinding> {
+    let raw = status_description?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm = normalize_vrc_profile_text(raw);
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let collapsed: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let snippet: String = trimmed.chars().take(72).collect();
+
+    let folded = leet_fold_alpha(trimmed);
+    let tokens = alpha_word_tokens(&lower);
+    if ABUSE_SUBSTRINGS.iter().any(|bad| folded.contains(bad))
+        || tokens.iter().any(|t| ABUSE_TOKENS.contains(&t.as_str()))
+    {
+        return Some(ProfileFieldFinding {
+            field: "status",
+            reason: "Abusive or self-harm content in status".to_string(),
+            severity: Severity::Critical,
+            snippet,
+        });
+    }
+
+    for kw in custom_keywords {
+        if matches_keyword_or_domain(&lower, &collapsed, kw) {
+            let sev = if kw.trim().eq_ignore_ascii_case("crasher")
+                || kw.contains("nigger")
+                || kw.contains("faggot")
+                || kw.contains("hexed")
+            {
+                Severity::High
+            } else {
+                Severity::Warning
+            };
+            return Some(ProfileFieldFinding {
+                field: "status",
+                reason: format!("Flagged status keyword: \"{}\"", kw.trim()),
+                severity: sev,
+                snippet,
+            });
+        }
+    }
+    None
+}
+
 pub fn detect_bio_keyword(bio: Option<&str>, markers: &[String]) -> Option<String> {
     let b = bio?.trim();
     if b.is_empty() || markers.is_empty() {
         return None;
     }
-    let collapsed: String = b
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+    let norm = normalize_vrc_profile_text(b).to_lowercase();
+    let collapsed: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
     for m in markers {
-        let clean: String = m
-            .trim()
-            .to_lowercase()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if clean.len() >= 3 && collapsed.contains(&clean) {
+        if matches_keyword_or_domain(&norm, &collapsed, m) {
             return Some(m.trim().to_string());
         }
     }
@@ -1274,6 +1557,32 @@ pub fn evaluate_factual_flags(
             severity: Severity::Warning,
             source_basis: "VRChat API".to_string(),
         });
+    }
+
+    if settings.scan_pronouns_and_status {
+        if let Some(finding) = scan_pronouns_concerning(
+            player.pronouns.as_deref(),
+            &settings.flagged_pronoun_keywords,
+        ) {
+            flags.push(FlagReason {
+                code: "pronoun_flagged".to_string(),
+                label: format!("Concerning Pronouns ({}): \"{}\"", finding.reason, finding.snippet),
+                severity: finding.severity,
+                source_basis: "VRChat Profile (Pronouns)".to_string(),
+            });
+        }
+        if let Some(finding) = scan_status_concerning(
+            player.status.as_deref(),
+            player.status_description.as_deref(),
+            &settings.flagged_status_keywords,
+        ) {
+            flags.push(FlagReason {
+                code: "status_flagged".to_string(),
+                label: format!("Concerning Status ({}): \"{}\"", finding.reason, finding.snippet),
+                severity: finding.severity,
+                source_basis: "VRChat Profile (Status)".to_string(),
+            });
+        }
     }
 
     if player.followed_worlds_recent >= 3 {

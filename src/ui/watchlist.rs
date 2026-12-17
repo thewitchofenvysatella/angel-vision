@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 pub struct WatchlistViewState {
-    pub main_tab: u8, // 0=Watchlist, 1=Tag Registry, 2=Profile Edits, 3=Feeds
+    pub alerts_subtab: u8, // 0=Alerts Feed, 1=Custom Tags, 2=Profile Edits, 3=Feeds
     pub show_add_form: bool,
     pub alert_cat_filter: String,
     pub alert_sev_filter: String,
@@ -54,7 +54,7 @@ pub struct WatchlistViewState {
 impl Default for WatchlistViewState {
     fn default() -> Self {
         Self {
-            main_tab: 0,
+            alerts_subtab: 0,
             show_add_form: false,
             alert_cat_filter: "all".to_string(),
             alert_sev_filter: "all".to_string(),
@@ -100,104 +100,82 @@ pub fn render(
 ) {
     let sm = snap.settings.streamer_mode_enabled;
 
-    // Unified Full-Width Top Subtab Bar (Watchlist & Alerts separated)
-    let cur_tab = state.main_tab.min(3);
-    let mut next_tab: Option<u8> = None;
+    // Dedicated Watchlist-only view: strictly People (`usr_`), Names / Evader Aliases, and Groups (`grp_`).
+    let people_id_cnt = snap
+        .watchlist
+        .iter()
+        .filter(|w| w.entity_type == "user" && w.target_value.starts_with("usr_"))
+        .count();
+    let names_cnt = snap
+        .watchlist
+        .iter()
+        .filter(|w| w.entity_type == "user" && !w.target_value.starts_with("usr_"))
+        .count();
+    let grp_cnt = snap
+        .watchlist
+        .iter()
+        .filter(|w| w.entity_type == "group")
+        .count();
+    let total_pg = people_id_cnt + names_cnt + grp_cnt;
+
     theme::split_header_row(
         ui,
         |ui| {
-            if theme::pill_toggle_button(
-                ui,
-                &format!("Watchlist ({})", snap.watchlist.len()),
-                cur_tab == 0,
-                ACCENT_CYAN,
-            )
-            .clicked()
-            {
-                next_tab = Some(0);
-            }
-            if theme::pill_toggle_button(
-                ui,
-                &format!("Tags ({})", snap.custom_tags.len()),
-                cur_tab == 1,
-                ACCENT_PURPLE,
-            )
-            .clicked()
-            {
-                next_tab = Some(1);
-            }
-            if theme::pill_toggle_button(
-                ui,
-                &format!("Edits ({})", snap.profile_changes.len()),
-                cur_tab == 2,
-                ACCENT_BLUE,
-            )
-            .clicked()
-            {
-                next_tab = Some(2);
-            }
-            if theme::pill_toggle_button(
-                ui,
-                &format!("Feeds ({})", snap.watchlist_subscriptions.len()),
-                cur_tab == 3,
-                ACCENT_CYAN,
-            )
-            .clicked()
-            {
-                next_tab = Some(3);
-            }
+            ui.label(
+                RichText::new(format!("Watchlist — People, Names & Groups ({})", total_pg))
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT_MAIN),
+            );
+            theme::badge_pill(ui, &format!("{} People", people_id_cnt), ACCENT_CYAN);
+            theme::badge_pill(ui, &format!("{} Names", names_cnt), ACCENT_GOLD);
+            theme::badge_pill(ui, &format!("{} Groups", grp_cnt), ACCENT_BLUE);
         },
         |ui| {
-            if cur_tab == 0 {
-                let add_lbl = if state.show_add_form { "Close Form" } else { "+ Add Entry" };
-                if theme::pill_toggle_button(ui, add_lbl, state.show_add_form, ACCENT_CYAN).clicked()
+            let add_lbl = if state.show_add_form { "Close Form" } else { "+ Add Person / Name / Group" };
+            if theme::pill_toggle_button(ui, add_lbl, state.show_add_form, ACCENT_CYAN).clicked() {
+                state.show_add_form = !state.show_add_form;
+            }
+            if ui.small_button("Export").on_hover_text("Export .vrcwatch JSON").clicked() {
+                let json = engine.export_vrcwatch_json(None);
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("angel-vision-watchlist.vrcwatch")
+                    .add_filter("VRCWatch Share", &["vrcwatch", "json"])
+                    .save_file()
                 {
-                    state.show_add_form = !state.show_add_form;
+                    let _ = std::fs::write(&path, &json);
+                    state.import_status = Some(format!("Exported to {}", path.display()));
                 }
-                if ui.small_button("Export").on_hover_text("Export .vrcwatch JSON").clicked() {
-                    let json = engine.export_vrcwatch_json(None);
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("angel-vision-watchlist.vrcwatch")
-                        .add_filter("VRCWatch Share", &["vrcwatch", "json"])
-                        .save_file()
-                    {
-                        let _ = std::fs::write(&path, &json);
-                        state.import_status = Some(format!("Exported to {}", path.display()));
+            }
+            if ui.small_button("Import").on_hover_text("Import .vrcwatch JSON").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("VRCWatch / JSON", &["vrcwatch", "json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => match engine.import_vrcwatch_json(&raw, "merge") {
+                            Ok((w, n)) => {
+                                state.import_status = Some(format!(
+                                    "Imported {} watchlist + {} notes cleanly!",
+                                    w, n
+                                ));
+                            }
+                            Err(e) => {
+                                state.import_status = Some(format!("Import error: {}", e))
+                            }
+                        },
+                        Err(e) => state.import_status = Some(format!("Read error: {}", e)),
                     }
                 }
-                if ui.small_button("Import").on_hover_text("Import .vrcwatch JSON").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("VRCWatch / JSON", &["vrcwatch", "json"])
-                        .pick_file()
-                    {
-                        match std::fs::read_to_string(&path) {
-                            Ok(raw) => match engine.import_vrcwatch_json(&raw, "merge") {
-                                Ok((w, n)) => {
-                                    state.import_status = Some(format!(
-                                        "Imported {} watchlist + {} notes cleanly!",
-                                        w, n
-                                    ));
-                                }
-                                Err(e) => {
-                                    state.import_status = Some(format!("Import error: {}", e))
-                                }
-                            },
-                            Err(e) => state.import_status = Some(format!("Read error: {}", e)),
-                        }
-                    }
-                }
-                if snap.auth.status == crate::models::AuthStatus::Authenticated
-                    && !snap.api_offline_mode
-                    && ui.small_button("Poll Online").clicked()
-                {
-                    engine.poll_watchlist_online_now();
-                }
+            }
+            if snap.auth.status == crate::models::AuthStatus::Authenticated
+                && !snap.api_offline_mode
+                && ui.small_button("Poll Online").clicked()
+            {
+                engine.poll_watchlist_online_now();
             }
         },
     );
-    if let Some(t) = next_tab {
-        state.main_tab = t;
-    }
 
     if let Some(st) = &state.import_status {
         ui.label(RichText::new(st).size(10.5).color(ACCENT_CYAN));
@@ -205,8 +183,7 @@ pub fn render(
 
     ui.add_space(5.0);
 
-    match cur_tab {
-        0 => {
+    {
             // Always-accessible Smart Watchlist Add + VRChat/AI Multi-Occurrence Lookup strip
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -372,15 +349,15 @@ pub fn render(
 
             // Collapsible Add Watchlist Entry Form
             if state.show_add_form {
+                if state.form_type != "user" && state.form_type != "group" {
+                    state.form_type = "user".to_string();
+                }
                 theme::card_frame().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("New Watchlist Target").size(12.0).strong().color(ACCENT_CYAN));
+                        ui.label(RichText::new("New Watchlist Entry (People, Names & Groups)").size(12.0).strong().color(ACCENT_CYAN));
                         for (t, lbl) in [
-                            ("user", "User"),
-                            ("group", "Group"),
-                            ("avatar", "Avatar"),
-                            ("world", "World"),
-                            ("keyword", "Keyword"),
+                            ("user", "Person / Name (usr_ or alias)"),
+                            ("group", "Group (grp_ / shortCode)"),
                         ] {
                             if theme::pill_toggle_button(ui, lbl, state.form_type == t, ACCENT_BLUE)
                                 .clicked()
@@ -637,25 +614,19 @@ pub fn render(
                 ui.add_space(5.0);
             }
 
-            // Compact Search, Entity-Type & Severity Filter Bar
-            let av_cnt = snap.watchlist.iter().filter(|w| w.entity_type == "avatar").count();
-            let usr_cnt = snap.watchlist.iter().filter(|w| w.entity_type == "user").count();
-            let grp_cnt = snap.watchlist.iter().filter(|w| w.entity_type == "group").count();
+            // Search, Person/Name/Group & Severity Filter Bar (dedicated strictly to people, names & groups)
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.search_filter)
-                        .desired_width(210.0)
-                        .hint_text("Search watchlist by name, ID, note, or tag..."),
+                        .desired_width(220.0)
+                        .hint_text("Filter watched people, names, aliases, groups, notes..."),
                 );
-                for (ef, lbl) in [
-                    ("all", "All Types".to_string()),
-                    ("user", format!("Users ({})", usr_cnt)),
-                    ("avatar", format!("👁 Avatars ({})", av_cnt)),
-                    ("group", format!("Groups ({})", grp_cnt)),
-                    ("keyword", "Keywords".to_string()),
-                    ("world", "Worlds".to_string()),
+                for (ef, lbl, col) in [
+                    ("all", format!("All ({})", total_pg), ACCENT_CYAN),
+                    ("people", format!("People usr_ ({})", people_id_cnt), ACCENT_CYAN),
+                    ("names", format!("Names / Aliases ({})", names_cnt), ACCENT_GOLD),
+                    ("group", format!("Groups ({})", grp_cnt), ACCENT_BLUE),
                 ] {
-                    let col = if ef == "avatar" { ACCENT_PURPLE } else { ACCENT_BLUE };
                     if theme::pill_toggle_button(ui, &lbl, state.entity_filter == ef, col).clicked() {
                         state.entity_filter = ef.to_string();
                     }
@@ -689,18 +660,34 @@ pub fn render(
             ui.add_space(4.0);
 
             let fq = state.search_filter.trim().to_ascii_lowercase();
+            let watched_pg: Vec<&WatchlistEntry> = snap
+                .watchlist
+                .iter()
+                .filter(|w| w.entity_type == "user" || w.entity_type == "group")
+                .collect();
             egui::ScrollArea::vertical().id_salt("wl_list_scroll").show(ui, |ui| {
-                if snap.watchlist.is_empty() {
+                if watched_pg.is_empty() {
                     theme::card_frame().show(ui, |ui| {
                         ui.label(
-                            RichText::new("No watchlist entries yet. Click '+ Add Entry' above or flag/watch anyone from Live Instance.")
+                            RichText::new("No people, names, or groups on your watchlist yet. Use the form above or click Watch / P1 Flag on any user or group.")
                                 .size(11.5)
                                 .color(TEXT_DIM),
                         );
                     });
                 }
-                for w in &snap.watchlist {
-                    if state.entity_filter != "all" && w.entity_type != state.entity_filter {
+                for w in watched_pg {
+                    let type_ok = match state.entity_filter.as_str() {
+                        "all" => true,
+                        "people" => w.entity_type == "user" && w.target_value.starts_with("usr_"),
+                        "names" => {
+                            w.entity_type == "user"
+                                && (!w.target_value.starts_with("usr_") || !w.branch_aliases().is_empty())
+                        }
+                        "group" => w.entity_type == "group",
+                        // Fallback if filter held an old selection before refactor
+                        _ => true,
+                    };
+                    if !type_ok {
                         continue;
                     }
                     if let Some(sv) = state.severity_filter {
@@ -719,7 +706,7 @@ pub fn render(
                     }
                     let scol = theme::sev_color(w.severity);
                     let intel = if w.entity_type == "user" {
-                        Some(engine.get_watchlist_card_intel(w))
+                        snap.watchlist_card_intel.get(&w.id).cloned()
                     } else {
                         None
                     };
@@ -991,195 +978,207 @@ pub fn render(
                     ui.add_space(4.0);
                 }
             });
-        }
-        1 => {
-            theme::card_frame().show(ui, |ui| {
-                ui.label(
-                    RichText::new("Create Custom Tag (Shared across Notes, Watchlist, Players & Groups)")
-                        .size(12.0)
-                        .strong()
-                        .color(ACCENT_PURPLE),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.new_tag_name)
-                            .desired_width(150.0)
-                            .hint_text("Tag name"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.new_tag_color)
-                            .desired_width(76.0)
-                            .hint_text("#22d3ee"),
-                    );
-                    for pcol in ["#ef4444", "#f97316", "#eab308", "#22d3ee", "#a78bfa", "#10b981", "#ec4899"] {
-                        let c = theme::parse_hex_color(pcol, ACCENT_CYAN);
-                        if theme::clickable_badge(ui, "■", c, state.new_tag_color == pcol).clicked() {
-                            state.new_tag_color = pcol.to_string();
-                        }
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.new_tag_desc)
-                            .desired_width(210.0)
-                            .hint_text("Description"),
-                    );
-                    ui.checkbox(&mut state.new_tag_alert_on_join, "Alert on Join");
-                    if ui.button("Save Tag").clicked() && !state.new_tag_name.trim().is_empty() {
-                        let name = state.new_tag_name.trim().to_string();
-                        engine.upsert_custom_tag(CustomTag {
-                            id: format!("tag-{}", name.to_ascii_lowercase().replace(' ', "-")),
-                            name,
-                            color: state.new_tag_color.clone(),
-                            description: state.new_tag_desc.trim().to_string(),
-                            default_priority: state.new_tag_prio,
-                            alert_on_join: state.new_tag_alert_on_join,
-                            created_at: 0,
-                        });
-                        state.new_tag_name.clear();
-                        state.new_tag_desc.clear();
-                    }
-                });
-            });
-            ui.add_space(5.0);
-            egui::ScrollArea::vertical()
-                .id_salt("tag_reg_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    for ct in &snap.custom_tags {
-                        let c = theme::parse_hex_color(&ct.color, ACCENT_CYAN);
-                        theme::highlighted_card_frame(c, BG_CARD_ALT).show(ui, |ui| {
-                            ui.set_max_width(ui.available_width());
-                            theme::split_header_row(
-                                ui,
-                                |ui| {
-                                    theme::badge_pill(ui, &ct.name, c);
-                                    theme::badge_pill(ui, &format!("P{}", ct.default_priority), TEXT_MUTED);
-                                    ui.label(
-                                        RichText::new(theme::truncate_ellipsis(&ct.description, 48))
-                                            .size(10.8)
-                                            .color(TEXT_MUTED),
-                                    );
-                                },
-                                |ui| {
-                                    if theme::danger_button(ui, "Delete").clicked() {
-                                        engine.delete_custom_tag(&ct.id);
-                                    }
-                                    let aj_lbl = if ct.alert_on_join {
-                                        "Join Alert: ON"
-                                    } else {
-                                        "Join Alert: OFF"
-                                    };
-                                    if theme::pill_toggle_button(ui, aj_lbl, ct.alert_on_join, SEV_WARNING)
-                                        .clicked()
-                                    {
-                                        let mut next = ct.clone();
-                                        next.alert_on_join = !next.alert_on_join;
-                                        engine.upsert_custom_tag(next);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(2.5);
-                    }
-                });
-        }
-        2 => {
-            egui::ScrollArea::vertical().id_salt("prof_changes_scroll").show(ui, |ui| {
-                if snap.profile_changes.is_empty() {
-                    theme::card_frame().show(ui, |ui| {
-                        ui.label(
-                            RichText::new("No bio, status, or group membership diffs recorded yet.")
-                                .size(11.5)
-                                .color(TEXT_DIM),
-                        );
-                    });
-                }
-                for pc in &snap.profile_changes {
-                    theme::card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(mask_str(&pc.display_name, sm)).strong().color(TEXT_MAIN));
-                            theme::badge_pill(ui, &pc.field, ACCENT_BLUE);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(fmt_ts(pc.timestamp)).size(10.0).color(TEXT_DIM));
-                            });
-                        });
-                        ui.label(RichText::new(format!("Old: {}", pc.old_value)).size(10.8).color(TEXT_DIM));
-                        ui.label(RichText::new(format!("New: {}", pc.new_value)).size(10.8).color(TEXT_MAIN));
-                    });
-                    ui.add_space(3.0);
-                }
-            });
-        }
-        _ => {
-            theme::card_frame().show(ui, |ui| {
-                ui.label(
-                    RichText::new("Add Remote Blocklist / .vrcwatch Feed")
-                        .size(12.0)
-                        .strong()
-                        .color(ACCENT_CYAN),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.sub_name)
-                            .desired_width(150.0)
-                            .hint_text("Feed name"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.sub_url)
-                            .desired_width(280.0)
-                            .hint_text("https://.../list.vrcwatch"),
-                    );
-                    if ui.button("Subscribe").clicked() && !state.sub_url.trim().is_empty() {
-                        let sub = WatchlistSubscription {
-                            id: Uuid::new_v4().to_string(),
-                            name: if state.sub_name.trim().is_empty() {
-                                "Shared Feed".to_string()
-                            } else {
-                                state.sub_name.trim().to_string()
-                            },
-                            source_url: state.sub_url.trim().to_string(),
-                            mode: "merge".to_string(),
-                            enabled: true,
-                            last_synced_at: None,
-                            last_count: None,
-                            last_error: None,
-                        };
-                        let id = sub.id.clone();
-                        engine.upsert_subscription(sub);
-                        engine.sync_subscription_now(&id);
-                        state.sub_name.clear();
-                        state.sub_url.clear();
-                    }
-                });
-            });
-            ui.add_space(5.0);
-            egui::ScrollArea::vertical().id_salt("subs_scroll").show(ui, |ui| {
-                for sub in &snap.watchlist_subscriptions {
-                    theme::card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&sub.name).strong().color(TEXT_MAIN));
-                            if let Some(cnt) = sub.last_count {
-                                theme::badge_pill(ui, &format!("{} entries", cnt), ACCENT_CYAN);
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if theme::danger_button(ui, "Delete").clicked() {
-                                    engine.delete_subscription(&sub.id);
-                                }
-                                if ui.small_button("Sync Now").clicked() {
-                                    engine.sync_subscription_now(&sub.id);
-                                }
-                            });
-                        });
-                        ui.label(RichText::new(&sub.source_url).size(10.5).color(TEXT_DIM));
-                        if let Some(err) = &sub.last_error {
-                            ui.label(RichText::new(err).size(10.5).color(SEV_HIGH));
-                        }
-                    });
-                    ui.add_space(3.0);
-                }
-            });
-        }
     }
+}
+
+fn render_custom_tags_panel(
+    ui: &mut Ui,
+    state: &mut WatchlistViewState,
+    snap: &Snapshot,
+    engine: &SentinelEngine,
+) {
+    theme::card_frame().show(ui, |ui| {
+        ui.label(
+            RichText::new("Create Custom Tag (Shared across Notes, Watchlist, Players & Groups)")
+                .size(12.0)
+                .strong()
+                .color(ACCENT_PURPLE),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_tag_name)
+                    .desired_width(150.0)
+                    .hint_text("Tag name"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_tag_color)
+                    .desired_width(76.0)
+                    .hint_text("#22d3ee"),
+            );
+            for pcol in ["#ef4444", "#f97316", "#eab308", "#22d3ee", "#a78bfa", "#10b981", "#ec4899"] {
+                let c = theme::parse_hex_color(pcol, ACCENT_CYAN);
+                if theme::clickable_badge(ui, "■", c, state.new_tag_color == pcol).clicked() {
+                    state.new_tag_color = pcol.to_string();
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_tag_desc)
+                    .desired_width(210.0)
+                    .hint_text("Description"),
+            );
+            ui.checkbox(&mut state.new_tag_alert_on_join, "Alert on Join");
+            if ui.button("Save Tag").clicked() && !state.new_tag_name.trim().is_empty() {
+                let name = state.new_tag_name.trim().to_string();
+                engine.upsert_custom_tag(CustomTag {
+                    id: format!("tag-{}", name.to_ascii_lowercase().replace(' ', "-")),
+                    name,
+                    color: state.new_tag_color.clone(),
+                    description: state.new_tag_desc.trim().to_string(),
+                    default_priority: state.new_tag_prio,
+                    alert_on_join: state.new_tag_alert_on_join,
+                    created_at: 0,
+                });
+                state.new_tag_name.clear();
+                state.new_tag_desc.clear();
+            }
+        });
+    });
+    ui.add_space(5.0);
+    egui::ScrollArea::vertical()
+        .id_salt("tag_reg_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            for ct in &snap.custom_tags {
+                let c = theme::parse_hex_color(&ct.color, ACCENT_CYAN);
+                theme::highlighted_card_frame(c, BG_CARD_ALT).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    theme::split_header_row(
+                        ui,
+                        |ui| {
+                            theme::badge_pill(ui, &ct.name, c);
+                            theme::badge_pill(ui, &format!("P{}", ct.default_priority), TEXT_MUTED);
+                            ui.label(
+                                RichText::new(theme::truncate_ellipsis(&ct.description, 48))
+                                    .size(10.8)
+                                    .color(TEXT_MUTED),
+                            );
+                        },
+                        |ui| {
+                            if theme::danger_button(ui, "Delete").clicked() {
+                                engine.delete_custom_tag(&ct.id);
+                            }
+                            let aj_lbl = if ct.alert_on_join {
+                                "Join Alert: ON"
+                            } else {
+                                "Join Alert: OFF"
+                            };
+                            if theme::pill_toggle_button(ui, aj_lbl, ct.alert_on_join, SEV_WARNING)
+                                .clicked()
+                            {
+                                let mut next = ct.clone();
+                                next.alert_on_join = !next.alert_on_join;
+                                engine.upsert_custom_tag(next);
+                            }
+                        },
+                    );
+                });
+                ui.add_space(2.5);
+            }
+        });
+}
+
+fn render_profile_changes_panel(ui: &mut Ui, snap: &Snapshot, sm: bool) {
+    egui::ScrollArea::vertical().id_salt("prof_changes_scroll").show(ui, |ui| {
+        if snap.profile_changes.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("No bio, status, or group membership diffs recorded yet.")
+                        .size(11.5)
+                        .color(TEXT_DIM),
+                );
+            });
+        }
+        for pc in &snap.profile_changes {
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(mask_str(&pc.display_name, sm)).strong().color(TEXT_MAIN));
+                    theme::badge_pill(ui, &pc.field, ACCENT_BLUE);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(fmt_ts(pc.timestamp)).size(10.0).color(TEXT_DIM));
+                    });
+                });
+                ui.label(RichText::new(format!("Old: {}", pc.old_value)).size(10.8).color(TEXT_DIM));
+                ui.label(RichText::new(format!("New: {}", pc.new_value)).size(10.8).color(TEXT_MAIN));
+            });
+            ui.add_space(3.0);
+        }
+    });
+}
+
+fn render_feeds_panel(
+    ui: &mut Ui,
+    state: &mut WatchlistViewState,
+    snap: &Snapshot,
+    engine: &SentinelEngine,
+) {
+    theme::card_frame().show(ui, |ui| {
+        ui.label(
+            RichText::new("Add Remote Blocklist / .vrcwatch Feed")
+                .size(12.0)
+                .strong()
+                .color(ACCENT_CYAN),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.sub_name)
+                    .desired_width(150.0)
+                    .hint_text("Feed name"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.sub_url)
+                    .desired_width(280.0)
+                    .hint_text("https://.../list.vrcwatch"),
+            );
+            if ui.button("Subscribe").clicked() && !state.sub_url.trim().is_empty() {
+                let sub = WatchlistSubscription {
+                    id: Uuid::new_v4().to_string(),
+                    name: if state.sub_name.trim().is_empty() {
+                        "Shared Feed".to_string()
+                    } else {
+                        state.sub_name.trim().to_string()
+                    },
+                    source_url: state.sub_url.trim().to_string(),
+                    mode: "merge".to_string(),
+                    enabled: true,
+                    last_synced_at: None,
+                    last_count: None,
+                    last_error: None,
+                };
+                let id = sub.id.clone();
+                engine.upsert_subscription(sub);
+                engine.sync_subscription_now(&id);
+                state.sub_name.clear();
+                state.sub_url.clear();
+            }
+        });
+    });
+    ui.add_space(5.0);
+    egui::ScrollArea::vertical().id_salt("subs_scroll").show(ui, |ui| {
+        for sub in &snap.watchlist_subscriptions {
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&sub.name).strong().color(TEXT_MAIN));
+                    if let Some(cnt) = sub.last_count {
+                        theme::badge_pill(ui, &format!("{} entries", cnt), ACCENT_CYAN);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::danger_button(ui, "Delete").clicked() {
+                            engine.delete_subscription(&sub.id);
+                        }
+                        if ui.small_button("Sync Now").clicked() {
+                            engine.sync_subscription_now(&sub.id);
+                        }
+                    });
+                });
+                ui.label(RichText::new(&sub.source_url).size(10.5).color(TEXT_DIM));
+                if let Some(err) = &sub.last_error {
+                    ui.label(RichText::new(err).size(10.5).color(SEV_HIGH));
+                }
+            });
+            ui.add_space(3.0);
+        }
+    });
 }
 
 pub fn render_alerts_page(
@@ -1190,13 +1189,14 @@ pub fn render_alerts_page(
     modal: &mut Option<PlayerModalTarget>,
 ) {
     let unread = snap.alerts.iter().filter(|a| !a.acknowledged).count();
+    let cur_sub = state.alerts_subtab.min(3);
 
     theme::split_header_row(
         ui,
         |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Alerts & Incident Feed ({} total | {} unread)",
+                    "Alerts & Feed ({} total | {} unread)",
                     snap.alerts.len(),
                     unread
                 ))
@@ -1204,21 +1204,49 @@ pub fn render_alerts_page(
                 .strong()
                 .color(TEXT_MAIN),
             );
+            for (idx, lbl, col) in [
+                (0u8, format!("Alerts Feed ({})", snap.alerts.len()), ACCENT_CYAN),
+                (1u8, format!("Custom Tags ({})", snap.custom_tags.len()), ACCENT_PURPLE),
+                (2u8, format!("Profile Edits ({})", snap.profile_changes.len()), ACCENT_BLUE),
+                (3u8, format!("Remote Feeds ({})", snap.watchlist_subscriptions.len()), ACCENT_CYAN),
+            ] {
+                if theme::pill_toggle_button(ui, &lbl, cur_sub == idx, col).clicked() {
+                    state.alerts_subtab = idx;
+                }
+            }
         },
         |ui| {
-            if ui.small_button("Acknowledge All").clicked() {
-                engine.acknowledge_all_alerts();
-            }
-            if ui.small_button("Test Alert").clicked() {
-                engine.test_alert_popup();
-            }
-            if theme::danger_button(ui, "Clear Alerts DB").clicked() {
-                engine.clear_alerts_only();
+            if cur_sub == 0 {
+                if ui.small_button("Acknowledge All").clicked() {
+                    engine.acknowledge_all_alerts();
+                }
+                if ui.small_button("Test Alert").clicked() {
+                    engine.test_alert_popup();
+                }
+                if theme::danger_button(ui, "Clear Alerts DB").clicked() {
+                    engine.clear_alerts_only();
+                }
             }
         },
     );
 
     ui.add_space(4.0);
+
+    match cur_sub {
+        1 => {
+            render_custom_tags_panel(ui, state, snap, engine);
+            return;
+        }
+        2 => {
+            render_profile_changes_panel(ui, snap, snap.settings.streamer_mode_enabled);
+            return;
+        }
+        3 => {
+            render_feeds_panel(ui, state, snap, engine);
+            return;
+        }
+        _ => {}
+    }
 
     // Search + Severity + Grouped Real Category Filter Bar
     theme::card_frame().show(ui, |ui| {
@@ -1252,7 +1280,7 @@ pub fn render_alerts_page(
             for (k, lbl) in [
                 ("all", "All Categories"),
                 ("watchlist", "Watchlist & Groups"),
-                ("people_notes", "Notes, Associates & Alts"),
+                ("people_notes", "Profiles, Notes & Alts"),
                 ("keywords_mod", "Keywords, Speech & Mod"),
                 ("bot_crash", "Bot Raids & Assets"),
                 ("system", "System & Instance"),
@@ -1284,7 +1312,7 @@ pub fn render_alerts_page(
                     ),
                     "people_notes" => matches!(
                         a.category.as_str(),
-                        "player" | "associate_link" | "multi_account" | "profile_change" | "new_account"
+                        "player" | "associate_link" | "multi_account" | "profile_change" | "new_account" | "concerning_profile"
                     ),
                     "keywords_mod" => matches!(
                         a.category.as_str(),

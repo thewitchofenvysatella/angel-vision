@@ -174,6 +174,7 @@ impl Database {
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -16000;
+            PRAGMA busy_timeout = 3000;
             ",
         )?;
         let db = Self {

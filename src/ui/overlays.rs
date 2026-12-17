@@ -1,6 +1,6 @@
 use crate::detection::recommend_moderation_target;
 use crate::engine::{SentinelEngine, Snapshot};
-use crate::models::QuickChatPreset;
+use crate::models::{QuickChatPreset, Severity};
 use crate::theme::{
     self, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GOLD, ACCENT_PURPLE, BG_CARD, BG_CARD_ALT, BG_ROOT,
     SEV_CRITICAL, SEV_HIGH, SEV_TRUSTED, SEV_WARNING, TEXT_DIM, TEXT_MAIN, TEXT_MUTED,
@@ -45,7 +45,9 @@ impl MiniCategoryKind {
 pub struct OverlayState {
     pub show_single_instance_hud: bool,
     pub show_perf_hud: bool,
-    pub single_hud_tab: u8, // 0=All (Groups+Users), 1=New & Bots Only, 2=Kick Queue
+    pub single_hud_tab: u8, // 0=All (Groups+Users), 1=New & Bots Only, 2=Kick Queue, 3=Online People
+    pub hud_online_filter: u8, // 0=All Online, 1=Friends, 2=Watchlist, 3=Joinable
+    pub hud_online_search: String,
     pub show_mini_roster: bool,
     pub show_quick_chatpad_window: bool,
     pub show_groups_mod_mini: bool,
@@ -84,6 +86,8 @@ impl Default for OverlayState {
             show_single_instance_hud: true,
             show_perf_hud: true,
             single_hud_tab: 0,
+            hud_online_filter: 0,
+            hud_online_search: String::new(),
             show_mini_roster: false,
             show_quick_chatpad_window: false,
             show_groups_mod_mini: false,
@@ -125,6 +129,285 @@ impl OverlayState {
         } else {
             self.open_category_minis.push(kind);
         }
+    }
+}
+
+struct HudOnlinePerson {
+    user_id: Option<String>,
+    display_name: String,
+    state_label: String,
+    status: Option<String>,
+    status_description: Option<String>,
+    trust_rank: Option<String>,
+    world_name: Option<String>,
+    world_id: Option<String>,
+    instance_id: Option<String>,
+    location: Option<String>,
+    is_friend: bool,
+    is_in_lobby: bool,
+    watchlist_sev: Option<Severity>,
+}
+
+fn collect_hud_online_people(snap: &Snapshot) -> Vec<HudOnlinePerson> {
+    let mut map: std::collections::HashMap<String, HudOnlinePerson> = std::collections::HashMap::new();
+
+    for f in snap.friends.iter().filter(|f| f.state != "offline") {
+        let key = f.id.to_ascii_lowercase();
+        let wl_sev = snap
+            .watchlist
+            .iter()
+            .filter(|w| {
+                w.entity_type == "user"
+                    && (w.target_value.eq_ignore_ascii_case(&f.id)
+                        || w.display_name.eq_ignore_ascii_case(&f.display_name))
+            })
+            .map(|w| w.severity)
+            .max();
+        let in_lobby = snap
+            .players
+            .iter()
+            .any(|p| p.user_id.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&f.id)));
+        map.insert(
+            key,
+            HudOnlinePerson {
+                user_id: Some(f.id.clone()),
+                display_name: f.display_name.clone(),
+                state_label: f.state.clone(),
+                status: f.status.clone(),
+                status_description: f.status_description.clone(),
+                trust_rank: Some(f.trust_rank.clone()),
+                world_name: f.world_name.clone(),
+                world_id: f.world_id.clone(),
+                instance_id: f.instance_id.clone(),
+                location: f.location.clone(),
+                is_friend: true,
+                is_in_lobby: in_lobby,
+                watchlist_sev: wl_sev,
+            },
+        );
+    }
+
+    for w in snap.watchlist.iter().filter(|w| {
+        w.entity_type == "user"
+            && matches!(w.last_known_state.as_str(), "online" | "active" | "in_instance")
+    }) {
+        let uid = w.target_value.starts_with("usr_").then(|| w.target_value.clone());
+        let key = uid
+            .as_deref()
+            .unwrap_or(&w.display_name)
+            .to_ascii_lowercase();
+        let (wid, iid) = w
+            .last_known_location
+            .as_deref()
+            .filter(|l| l.starts_with("wrld_"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(w_id, i_id)| (Some(w_id.to_string()), Some(i_id.to_string())))
+            .unwrap_or((None, None));
+        let in_lobby = snap.players.iter().any(|p| {
+            uid.as_deref()
+                .and_then(|u| p.user_id.as_deref().map(|pu| pu.eq_ignore_ascii_case(u)))
+                .unwrap_or(false)
+                || p.display_name.eq_ignore_ascii_case(&w.display_name)
+        });
+        map.entry(key)
+            .and_modify(|row| {
+                row.watchlist_sev = Some(row.watchlist_sev.map(|s| s.max(w.severity)).unwrap_or(w.severity));
+                row.is_in_lobby |= in_lobby;
+            })
+            .or_insert_with(|| HudOnlinePerson {
+                user_id: uid,
+                display_name: w.display_name.clone(),
+                state_label: w.last_known_state.clone(),
+                status: None,
+                status_description: None,
+                trust_rank: None,
+                world_name: None,
+                world_id: wid,
+                instance_id: iid,
+                location: w.last_known_location.clone(),
+                is_friend: false,
+                is_in_lobby: in_lobby,
+                watchlist_sev: Some(w.severity),
+            });
+    }
+
+    let mut out: Vec<HudOnlinePerson> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        b.watchlist_sev
+            .cmp(&a.watchlist_sev)
+            .then_with(|| b.is_in_lobby.cmp(&a.is_in_lobby))
+            .then_with(|| b.world_id.is_some().cmp(&a.world_id.is_some()))
+            .then_with(|| b.is_friend.cmp(&a.is_friend))
+            .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()))
+    });
+    out
+}
+
+fn render_online_people_browser(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    snap: &Snapshot,
+    engine: &SentinelEngine,
+    modal: &mut Option<PlayerModalTarget>,
+    passthrough: bool,
+) {
+    let sm = snap.settings.streamer_mode_enabled;
+    let all_online = collect_hud_online_people(snap);
+    let friends_cnt = all_online.iter().filter(|r| r.is_friend).count();
+    let wl_cnt = all_online.iter().filter(|r| r.watchlist_sev.is_some()).count();
+    let join_cnt = all_online.iter().filter(|r| r.world_id.is_some()).count();
+
+    if !passthrough {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.hud_online_search)
+                    .desired_width(140.0)
+                    .hint_text("Search online person/world..."),
+            );
+            if ui.small_button("Refresh").on_hover_text("Sync VRChat online friends & watchlist presence").clicked() {
+                engine.sync_social_now();
+                engine.poll_watchlist_online_now();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (idx, lbl, col) in [
+                (0u8, format!("All ({})", all_online.len()), ACCENT_CYAN),
+                (1u8, format!("Friends ({})", friends_cnt), SEV_TRUSTED),
+                (2u8, format!("Watchlist ({})", wl_cnt), SEV_CRITICAL),
+                (3u8, format!("Joinable ({})", join_cnt), ACCENT_BLUE),
+            ] {
+                if theme::pill_toggle_button(ui, &lbl, state.hud_online_filter == idx, col).clicked() {
+                    state.hud_online_filter = idx;
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    let q = state.hud_online_search.trim().to_ascii_lowercase();
+    let mut shown = 0usize;
+    for r in all_online {
+        let f_ok = match state.hud_online_filter {
+            1 => r.is_friend,
+            2 => r.watchlist_sev.is_some(),
+            3 => r.world_id.is_some(),
+            _ => true,
+        };
+        if !f_ok {
+            continue;
+        }
+        if !q.is_empty() {
+            let hit = r.display_name.to_ascii_lowercase().contains(&q)
+                || r.world_name.as_deref().unwrap_or("").to_ascii_lowercase().contains(&q)
+                || r.status_description.as_deref().unwrap_or("").to_ascii_lowercase().contains(&q)
+                || r.location.as_deref().unwrap_or("").to_ascii_lowercase().contains(&q);
+            if !hit {
+                continue;
+            }
+        }
+        shown += 1;
+        let status_norm = r.status.as_deref().unwrap_or(r.state_label.as_str()).to_ascii_lowercase();
+        let st_col = if status_norm.contains("join") {
+            ACCENT_CYAN
+        } else if status_norm.contains("ask") {
+            SEV_WARNING
+        } else if status_norm.contains("busy") {
+            SEV_CRITICAL
+        } else {
+            SEV_TRUSTED
+        };
+        let border_col = r.watchlist_sev.map(theme::sev_color).unwrap_or(st_col);
+        let st_finding = if snap.settings.scan_pronouns_and_status {
+            crate::detection::scan_status_concerning(
+                r.status.as_deref(),
+                r.status_description.as_deref(),
+                &snap.settings.flagged_status_keywords,
+            )
+        } else {
+            None
+        };
+
+        theme::highlighted_card_frame(border_col, BG_CARD).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                theme::badge_pill(
+                    ui,
+                    r.status.as_deref().unwrap_or(r.state_label.as_str()),
+                    st_col,
+                );
+                let name_disp = theme::truncate_ellipsis(&mask_str(&r.display_name, sm), 20);
+                if !passthrough {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(name_disp).size(10.8).strong().color(TEXT_MAIN))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        let ukey = r
+                            .user_id
+                            .clone()
+                            .unwrap_or_else(|| r.display_name.to_ascii_lowercase());
+                        *modal = Some(PlayerModalTarget::open_basic(
+                            ukey,
+                            r.user_id.clone(),
+                            r.display_name.clone(),
+                        ));
+                    }
+                } else {
+                    ui.label(RichText::new(name_disp).size(10.8).strong().color(TEXT_MAIN));
+                }
+                if r.is_in_lobby {
+                    theme::badge_pill(ui, "HERE", ACCENT_CYAN);
+                }
+                if let Some(wsev) = r.watchlist_sev {
+                    theme::badge_pill(ui, "WL", theme::sev_color(wsev));
+                } else if r.is_friend {
+                    theme::badge_pill(ui, "Friend", SEV_TRUSTED);
+                }
+                if let Some(ref tr) = r.trust_rank {
+                    theme::badge_pill(ui, tr, ACCENT_BLUE);
+                }
+                if !passthrough {
+                    if let Some(ref wid) = r.world_id {
+                        if ui.small_button("Join").on_hover_text("Launch VRChat into their instance").clicked() {
+                            engine.launch_world_with_options(wid, r.instance_id.as_deref());
+                        }
+                    }
+                }
+            });
+            if let Some(ref desc) = r.status_description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let col = st_finding
+                    .as_ref()
+                    .map(|f| theme::sev_color(f.severity))
+                    .unwrap_or(TEXT_MUTED);
+                let txt = if st_finding.is_some() {
+                    format!("⚠ {}", theme::truncate_ellipsis(desc, 56))
+                } else {
+                    theme::truncate_ellipsis(desc, 56)
+                };
+                ui.label(RichText::new(txt).size(9.6).color(col));
+            }
+            let loc_txt = r
+                .world_name
+                .as_deref()
+                .map(|w| mask_str(w, sm))
+                .or_else(|| r.location.as_deref().map(|l| match l {
+                    "private" => "Private World".to_string(),
+                    "offline" => "Offline".to_string(),
+                    other => mask_str(other, sm),
+                }))
+                .unwrap_or_else(|| "Online / Web".to_string());
+            ui.label(RichText::new(loc_txt).size(9.4).color(TEXT_DIM));
+        });
+        ui.add_space(2.0);
+    }
+
+    if shown == 0 {
+        ui.label(
+            RichText::new("No matching online friends or watchlisted users yet (sign in or click Refresh).")
+                .size(10.0)
+                .color(TEXT_DIM),
+        );
     }
 }
 
@@ -764,7 +1047,6 @@ pub fn render_secondary_viewports(
                         ui.label(RichText::new("Lobby Groups & Active Moderation History").strong().color(ACCENT_PURPLE));
                     });
                     ui.separator();
-                    let actions = engine.list_action_logs(None);
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.label(RichText::new(format!("Top Lobby Groups ({})", snap.instance_groups.len())).strong().color(ACCENT_CYAN));
                         for gd in snap.instance_groups.iter().take(8) {
@@ -781,7 +1063,7 @@ pub fn render_secondary_viewports(
                         }
                         ui.add_space(6.0);
                         ui.label(RichText::new("Recent Kicks / Bans / Warns / Joins").strong().color(SEV_WARNING));
-                        for act in actions.into_iter().take(20) {
+                        for act in snap.recent_instance_actions.iter().take(20) {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(fmt_ts_short(act.timestamp)).size(10.0).color(TEXT_DIM));
                                 theme::badge_pill(ui, &act.action_type, theme::sev_color(act.severity));
@@ -831,18 +1113,7 @@ pub fn render_secondary_viewports(
                             }
                         }
                         MiniCategoryKind::OnlineWatch => {
-                            for w in snap.watchlist.iter().filter(|w| w.last_known_state == "online" || w.last_known_state == "active") {
-                                theme::card_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        theme::badge_pill(ui, &w.last_known_state.to_uppercase(), SEV_TRUSTED);
-                                        ui.label(RichText::new(mask_str(&w.display_name, sm)).strong().color(TEXT_MAIN));
-                                    });
-                                    if let Some(loc) = &w.last_known_location {
-                                        ui.label(RichText::new(loc).size(10.0).color(TEXT_MUTED));
-                                    }
-                                });
-                                ui.add_space(2.0);
-                            }
+                            render_online_people_browser(ui, state, snap, engine, modal, false);
                         }
                         _ => {
                             let cat_filter = match kind {
@@ -1126,12 +1397,14 @@ fn render_single_instance_hud(
                 }
 
                 // Filter tabs when unlocked
+                let online_cnt = collect_hud_online_people(snap).len();
                 if !passthrough {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (idx, lbl) in [
-                            (0u8, "All (Grp + Users)".to_string()),
+                            (0u8, "All (Grp+Users)".to_string()),
                             (1u8, format!("New/Bots ({})", new_count + bot_count)),
-                            (2u8, format!("Kick Recs ({})", kick_count)),
+                            (2u8, format!("Kick ({})", kick_count)),
+                            (3u8, format!("Online ({})", online_cnt)),
                         ] {
                             if theme::pill_toggle_button(ui, &lbl, state.single_hud_tab == idx, accent).clicked() {
                                 state.single_hud_tab = idx;
@@ -1146,6 +1419,11 @@ fn render_single_instance_hud(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let tab = if passthrough { 0 } else { state.single_hud_tab };
+
+                        if tab == 3 {
+                            render_online_people_browser(ui, state, snap, engine, modal, passthrough);
+                            return;
+                        }
 
                         if tab == 2 {
                             // Dedicated Kick / Ban Queue View

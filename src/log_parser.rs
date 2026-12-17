@@ -44,7 +44,9 @@ fn avatar_id_re() -> &'static Regex {
 
 fn analysis_req_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)Requesting Get analysis/(file_[a-f0-9-]{36})/(\d+)/security").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:Requesting Get |Sending GET request to [^\s]*/api/1/)analysis/(file_[a-f0-9-]{36})/(\d+)(?:/(security|standard))?").unwrap()
+    })
 }
 
 fn sticker_re() -> &'static Regex {
@@ -297,6 +299,10 @@ pub fn parse_log_line(raw_line: &str) -> Option<ParsedTelemetry> {
     if let Some(caps) = analysis_req_re().captures(body) {
         let mut ev = base_event(timestamp, "avatar-analysis-request", format!("Analysis request {}", &caps[1]), Severity::Info);
         ev.file_id = Some(caps[1].to_string());
+        ev.detail = Some(match caps.get(3) {
+            Some(q) => format!("{}/{}/{}", &caps[1], &caps[2], q.as_str().to_ascii_lowercase()),
+            None => format!("{}/{}", &caps[1], &caps[2]),
+        });
         return Some(ev);
     }
 

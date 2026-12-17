@@ -115,14 +115,20 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(&panic_path, msg);
     }));
 
+    let Some(_single_instance_guard) =
+        win32::acquire_single_instance("Local\\AngelVisionSingleInstanceMutex")
+    else {
+        write_startup_log("Duplicate instance detected — focused existing window and exited cleanly.");
+        return Ok(());
+    };
+
     let engine = SentinelEngine::open_default(db_path).expect("Failed to start Angel Vision engine");
     write_startup_log("Engine opened; creating eframe native window");
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Angel Vision")
-        .with_inner_size([1220.0, 760.0])
-        .with_min_inner_size([880.0, 560.0])
-        .with_transparent(true);
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([920.0, 580.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -3033,5 +3039,186 @@ mod tests {
 
         eng.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn celeste_speed_defaults_and_longest_cooldown_hold() {
+        let def = models::AppSettings::default();
+        assert_eq!(def.api_rate_limit_ms, 100);
+        assert_eq!(def.api_max_req_per_min, 600);
+        assert!((def.ui_scale - 1.0).abs() < 0.001);
+        assert!(def.scan_pronouns_and_status);
+
+        let client = vrc_api::VrcApiClient::new(None);
+        assert_eq!(client.max_requests_per_minute(), 600);
+        client.set_rate_limits(100, 600);
+        assert_eq!(client.max_requests_per_minute(), 600);
+
+        client.trigger_cooldown_secs(45);
+        let first_rem = client.cooldown_remaining_secs();
+        assert!(first_rem >= 43);
+        client.trigger_cooldown_secs(5);
+        let after_shorter = client.cooldown_remaining_secs();
+        assert!(
+            after_shorter >= 43,
+            "Overlapping shorter 429 must never truncate existing cooldown (got {}s)",
+            after_shorter
+        );
+    }
+
+    #[test]
+    fn pronouns_and_status_scanner_handles_vrc_lookalikes_and_benign_cases() {
+        let def = models::AppSettings::default();
+        for ok in ["she/her", "they/them", "she/her puppy", "ze/hir", "ask me", "any pronouns", "   "] {
+            assert!(
+                detection::scan_pronouns_concerning(Some(ok), &def.flagged_pronoun_keywords).is_none(),
+                "Benign pronouns `{}` should not be flagged",
+                ok
+            );
+        }
+        assert!(detection::scan_pronouns_concerning(None, &def.flagged_pronoun_keywords).is_none());
+
+        let self_harm = detection::scan_pronouns_concerning(Some("she/kys"), &def.flagged_pronoun_keywords)
+            .expect("she/kys should be flagged");
+        assert_eq!(self_harm.severity, models::Severity::Critical);
+
+        let leet = detection::scan_pronouns_concerning(Some("k1ll y0urs3lf"), &def.flagged_pronoun_keywords)
+            .expect("leet obfuscated self-harm should be flagged");
+        assert_eq!(leet.severity, models::Severity::Critical);
+
+        let link = detection::scan_pronouns_concerning(
+            Some("discord\u{2024}gg\u{2044}badinvite"),
+            &def.flagged_pronoun_keywords,
+        )
+        .expect("VRChat lookalike invite link in pronouns should be flagged");
+        assert_eq!(link.field, "pronouns");
+
+        let slur = detection::scan_pronouns_concerning(Some("nick/her"), &def.flagged_pronoun_keywords)
+            .expect("deny-list pronoun entry should flag");
+        assert_eq!(slur.severity, models::Severity::High);
+
+        let long_dump = "x".repeat(90);
+        assert!(
+            detection::scan_pronouns_concerning(Some(&long_dump), &def.flagged_pronoun_keywords)
+                .is_some()
+        );
+
+        let st_hit = detection::scan_status_concerning(
+            Some("active"),
+            Some("Using hexed\u{2024}cc client right now"),
+            &def.flagged_status_keywords,
+        )
+        .expect("VRChat lookalike domain in statusDescription should flag");
+        assert_eq!(st_hit.field, "status");
+        assert!(
+            detection::scan_status_concerning(
+                Some("active"),
+                Some("Chilling with friends at The Black Cat"),
+                &def.flagged_status_keywords,
+            )
+            .is_none()
+        );
+
+        let p = models::LivePlayer {
+            key: "usr_scan1".to_string(),
+            user_id: Some("usr_scan1".to_string()),
+            display_name: "ScanTarget".to_string(),
+            joined_at: 0,
+            last_seen_at: 0,
+            is_local_player: false,
+            current_avatar_name: None,
+            current_avatar_id: None,
+            current_avatar_author: None,
+            last_avatar_size_mb: None,
+            last_avatar_particles: None,
+            last_avatar_audio_sources: None,
+            last_avatar_colliders: None,
+            avatar_switch_count: 0,
+            recent_avatar_switches: Vec::new(),
+            encounter_count: 1,
+            total_seen_seconds: 0,
+            trusted_ignored: false,
+            notes: Vec::new(),
+            encounter_note: String::new(),
+            entity_tags: Vec::new(),
+            watchlist_matches: Vec::new(),
+            recent_avatar_notice: None,
+            api_enriched: false,
+            trust_rank: None,
+            account_created_at: None,
+            account_age_days: None,
+            is_friend: false,
+            is_staff: false,
+            is_utility_bot: false,
+            age_verified: false,
+            is_vrc_plus: false,
+            last_platform: None,
+            bio: None,
+            status: None,
+            status_description: Some("crasher lobby testing".to_string()),
+            pronouns: Some("she/kys".to_string()),
+            thumbnail_url: None,
+            groups: Vec::new(),
+            mutual_friends: Vec::new(),
+            mutual_groups: Vec::new(),
+            mutual_friends_count: None,
+            mutual_groups_count: None,
+            associate_links: Vec::new(),
+            co_instance_links: Vec::new(),
+            co_clusters: Vec::new(),
+            multi_place_links: Vec::new(),
+            activity_profile: None,
+            alt_pattern_matches: Vec::new(),
+            avatar_ai_report: None,
+            account_ai_report: None,
+            flag_reasons: Vec::new(),
+            followed_worlds_recent: 0,
+            profile_change_count: 0,
+            join_count_this_instance: 1,
+            rapid_leave_count: 0,
+            shield_hide_avatar: false,
+            shield_show_avatar: false,
+            shield_muted: false,
+            shield_mute_chat: false,
+            shield_interact_off: false,
+            shield_blocked: false,
+            auto_shield_rule: None,
+            bot_risk_score: 0,
+            bot_signals: Vec::new(),
+            bot_cohort_key: None,
+            bot_lead_score: 0,
+            bot_lead_reasons: Vec::new(),
+            photon_actor_id: None,
+        };
+        let flags = detection::evaluate_factual_flags(&p, &[p.clone()], &def);
+        assert!(flags.iter().any(|f| f.code == "pronoun_flagged"));
+        assert!(flags.iter().any(|f| f.code == "status_flagged"));
+    }
+
+    #[test]
+    fn log_parser_extracts_api_analysis_bundle_request() {
+        let line1 = "2026.12.16 14:10:05 Log        -  [API] Sending GET request to https://api.vrchat.cloud/api/1/analysis/file_12345678-1234-1234-1234-1234567890ab/7/security";
+        let ev1 = log_parser::parse_log_line(line1).expect("Should parse [API] analysis request");
+        assert_eq!(ev1.event_type, "avatar-analysis-request");
+        assert_eq!(
+            ev1.file_id.as_deref(),
+            Some("file_12345678-1234-1234-1234-1234567890ab")
+        );
+        assert_eq!(
+            ev1.detail.as_deref(),
+            Some("file_12345678-1234-1234-1234-1234567890ab/7/security")
+        );
+
+        let line2 = "2026.12.16 14:10:06 Log        -  Requesting Get analysis/file_abcdef12-3456-7890-abcd-ef1234567890/3";
+        let ev2 = log_parser::parse_log_line(line2).expect("Should parse legacy analysis request");
+        assert_eq!(ev2.event_type, "avatar-analysis-request");
+        assert_eq!(
+            ev2.file_id.as_deref(),
+            Some("file_abcdef12-3456-7890-abcd-ef1234567890")
+        );
+        assert_eq!(
+            ev2.detail.as_deref(),
+            Some("file_abcdef12-3456-7890-abcd-ef1234567890/3")
+        );
     }
 }

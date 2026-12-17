@@ -191,6 +191,7 @@ pub struct Snapshot {
     pub lobby_scan_active: bool,
     pub lobby_scan_done: usize,
     pub lobby_scan_total: usize,
+    pub watchlist_card_intel: HashMap<String, WatchlistCardIntel>,
     // Real-time DXGI FPS & Photon/Network Ping Telemetry
     pub perf: PerfTelemetrySnapshot,
 }
@@ -376,6 +377,17 @@ enum BgCmd {
     RunWatchlistNameInvestigation {
         username: String,
     },
+    RefreshStartupEnv,
+    FetchFileAnalysis {
+        file_id: String,
+        version: u32,
+        qualifier: Option<String>,
+    },
+    FetchMutualsOnly {
+        user_key: String,
+        user_id: String,
+        display_name: String,
+    },
 }
 
 struct EngineCore {
@@ -526,6 +538,7 @@ struct EngineCore {
     ai_busy_status: Option<String>,
     ai_in_flight_keys: HashSet<String>,
     cached_stats: (i64, i64, i64, i64, i64, i64),
+    cached_watchlist_intel: HashMap<String, WatchlistCardIntel>,
 }
 
 impl EngineCore {
@@ -2618,8 +2631,89 @@ impl EngineCore {
                         }
                     }
 
+                    // Concerning Pronouns / Status / Bio Profile Alert
+                    if self.settings.scan_pronouns_and_status
+                        && self.settings.alert_categories.concerning_profile
+                    {
+                        let prof_flags: Vec<&FlagReason> = p_after
+                            .flag_reasons
+                            .iter()
+                            .filter(|f| {
+                                f.code == "pronoun_flagged"
+                                    || f.code == "status_flagged"
+                                    || f.code == "bio_keyword"
+                            })
+                            .collect();
+                        if !prof_flags.is_empty()
+                            && !self.dispatcher.should_throttle(&format!("profscan:{}", k), 300)
+                        {
+                            let max_sev = prof_flags
+                                .iter()
+                                .map(|f| f.severity)
+                                .max()
+                                .unwrap_or(Severity::Warning);
+                            let mut evidence: Vec<String> =
+                                prof_flags.iter().map(|f| f.label.clone()).collect();
+                            if let Some(pn) = p_after.pronouns.as_deref().filter(|s| !s.trim().is_empty()) {
+                                evidence.push(format!("Pronouns: {}", pn.trim()));
+                            }
+                            if let Some(st) = p_after.status_description.as_deref().filter(|s| !s.trim().is_empty()) {
+                                evidence.push(format!("Status: {}", st.trim()));
+                            }
+                            self.emit_alert(
+                                AlertRecord {
+                                    id: Uuid::new_v4().to_string(),
+                                    timestamp: now,
+                                    category: "concerning_profile".to_string(),
+                                    severity: max_sev,
+                                    priority: if max_sev >= Severity::High { 1 } else { 2 },
+                                    priority_score: compute_priority_score(
+                                        if max_sev >= Severity::High { 1 } else { 2 },
+                                        max_sev,
+                                        0,
+                                    ),
+                                    title: format!("Concerning Profile: {}", p_after.display_name),
+                                    message: prof_flags
+                                        .iter()
+                                        .map(|f| f.label.clone())
+                                        .collect::<Vec<_>>()
+                                        .join(" • "),
+                                    user_id: p_after.user_id.clone(),
+                                    display_name: Some(p_after.display_name.clone()),
+                                    world_name: self.instance.world_name.clone(),
+                                    location: self.instance.location.clone(),
+                                    note_preview: None,
+                                    tags: vec!["ProfileScan".to_string()],
+                                    evidence,
+                                    acknowledged: false,
+                                },
+                                false,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+
                     // Check enabled AutoMod rules against enriched user
                     self.evaluate_automod_rules_for_player(&p_after, Some(tx));
+
+                    // Stage-2 enrichment (Celeste pattern): defer slow /mutuals* calls to users
+                    // who are watched, linked, flagged, or exceed investigate threshold.
+                    let need_stage2_mutuals = p_after.mutual_friends_count.is_none()
+                        && (!p_after.watchlist_matches.is_empty()
+                            || !p_after.associate_links.is_empty()
+                            || !p_after.flag_reasons.is_empty()
+                            || p_after.bot_risk_score >= self.settings.bot_investigate_threshold);
+                    if need_stage2_mutuals
+                        && !self.settings.api_offline_mode
+                        && self.lobby_scan_in_flight.insert(format!("mut:{}", uid))
+                    {
+                        let _ = tx.send(BgCmd::FetchMutualsOnly {
+                            user_key: k.clone(),
+                            user_id: uid.clone(),
+                            display_name: p_after.display_name.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -3328,7 +3422,28 @@ impl EngineCore {
                         severity: Severity::Info,
                     });
                 }
-                "avatar-switch" | "avatar-unpack" | "avatar-id" | "avatar-analysis-request" => {
+                "avatar-analysis-request" => {
+                    if !is_catchup {
+                        if let Some(detail) = ev.detail.as_deref() {
+                            let parts: Vec<&str> = detail.split('/').collect();
+                            if let Some(fid) = parts.first().copied().filter(|s| s.starts_with("file_")) {
+                                let version = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                                let qualifier = parts.get(2).map(|s| s.to_string());
+                                if !self
+                                    .dispatcher
+                                    .should_throttle(&format!("avbundle:{}:{}", fid, version), 180)
+                                {
+                                    let _ = bg_tx.send(BgCmd::FetchFileAnalysis {
+                                        file_id: fid.to_string(),
+                                        version,
+                                        qualifier,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "avatar-switch" | "avatar-unpack" | "avatar-id" => {
                     let av_name = ev
                         .avatar_name
                         .clone()
@@ -5484,6 +5599,118 @@ impl EngineCore {
         self.sync_priority();
     }
 
+    fn build_watchlist_card_intel_inner(
+        &mut self,
+        entry: &WatchlistEntry,
+        wl_all: &[WatchlistEntry],
+        local_uid: Option<&str>,
+    ) -> WatchlistCardIntel {
+        let uid_opt = if entry.target_value.starts_with("usr_") {
+            Some(entry.target_value.clone())
+        } else {
+            self.db
+                .get_encounter_by_user_id_or_name(None, &entry.display_name)
+                .and_then(|e| e.user_id)
+        };
+        let ukey = uid_opt
+            .as_deref()
+            .map(norm_key)
+            .unwrap_or_else(|| norm_key(&entry.display_name));
+
+        let live_match = self
+            .players
+            .values()
+            .find(|p| {
+                uid_opt
+                    .as_deref()
+                    .and_then(|u| p.user_id.as_deref().map(|pu| pu.eq_ignore_ascii_case(u)))
+                    .unwrap_or(false)
+                    || p.display_name.eq_ignore_ascii_case(&entry.display_name)
+            })
+            .cloned();
+
+        let (groups, mf, mg) = if let Some(ref lp) = live_match {
+            (lp.groups.clone(), lp.mutual_friends.clone(), lp.mutual_groups.clone())
+        } else if let Some(ref u) = uid_opt {
+            self.db.get_cached_player_intel(u)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let enc = self
+            .db
+            .get_encounter_by_user_id_or_name(uid_opt.as_deref(), &entry.display_name);
+        let assoc_targets = self.build_watchlist_associate_targets(wl_all, uid_opt.as_deref());
+        let associate_links = detect_associate_links_from_intel(
+            uid_opt.as_deref(),
+            &entry.display_name,
+            &groups,
+            &mf,
+            &mg,
+            &assoc_targets,
+        );
+        let co_links = self.db.get_co_instance_links(&ukey, uid_opt.as_deref(), 20);
+        let co_clusters =
+            self.db
+                .get_co_instance_clusters_for_user(&ukey, uid_opt.as_deref(), 2, local_uid);
+        let shared_instances = self.db.list_user_shared_instances(&ukey, uid_opt.as_deref(), 15);
+        let notes = self
+            .db
+            .notes_for_user(uid_opt.as_deref(), Some(&ukey), Some(&entry.display_name));
+        let entity_tags = self.db.list_entity_tags(
+            Some(NoteEntityType::User),
+            uid_opt.as_deref().or(Some(&ukey)),
+            Some(&entry.display_name),
+        );
+        let is_friend = live_match.as_ref().map(|p| p.is_friend).unwrap_or_else(|| {
+            uid_opt
+                .as_deref()
+                .map(|u| self.friends.iter().any(|f| f.id.eq_ignore_ascii_case(u)))
+                .unwrap_or(false)
+        });
+        let trust_rank = live_match
+            .as_ref()
+            .and_then(|p| p.trust_rank.clone())
+            .or_else(|| enc.as_ref().and_then(|e| e.trust_rank.clone()));
+        let account_age_days = live_match
+            .as_ref()
+            .and_then(|p| p.account_age_days)
+            .or_else(|| {
+                enc.as_ref()
+                    .and_then(|e| e.account_created_at.as_deref())
+                    .and_then(|d| detection::compute_account_age_days(Some(d)))
+            });
+
+        WatchlistCardIntel {
+            user_id: uid_opt,
+            display_name: entry.display_name.clone(),
+            is_online: live_match.is_some()
+                || matches!(entry.last_known_state.as_str(), "online" | "active" | "in_instance"),
+            is_in_instance: live_match.is_some(),
+            is_friend,
+            trust_rank,
+            account_age_days,
+            encounter_count: live_match
+                .as_ref()
+                .map(|p| p.encounter_count)
+                .or_else(|| enc.as_ref().map(|e| e.encounter_count))
+                .unwrap_or(0),
+            last_avatar_name: live_match
+                .as_ref()
+                .and_then(|p| p.current_avatar_name.clone())
+                .or_else(|| enc.as_ref().and_then(|e| e.last_avatar_name.clone())),
+            groups,
+            mutual_friends: mf,
+            mutual_groups: mg,
+            associate_links,
+            co_links,
+            co_clusters,
+            shared_instances,
+            notes,
+            entity_tags,
+        }
+    }
+
     fn snapshot(&mut self) -> Snapshot {
         let now = Self::now_ms();
         self.join_banners.retain(|b| b.expires_at_ms > now);
@@ -5577,6 +5804,26 @@ impl EngineCore {
             let cur_players: Vec<LivePlayer> = self.players.values().cloned().collect();
             self.cached_speaker_suspects =
                 compute_speaker_suspect_tallies(&self.cached_speaker_incidents, &cur_players);
+            let local_uid_snap = self
+                .instance
+                .local_user_id
+                .clone()
+                .or_else(|| self.auth.user_id.clone());
+            let mut next_wl_intel = HashMap::new();
+            let wl_snapshot = self.cached_watchlist.clone();
+            for w in &wl_snapshot {
+                if w.entity_type == "user" {
+                    next_wl_intel.insert(
+                        w.id.clone(),
+                        self.build_watchlist_card_intel_inner(
+                            w,
+                            &wl_snapshot,
+                            local_uid_snap.as_deref(),
+                        ),
+                    );
+                }
+            }
+            self.cached_watchlist_intel = next_wl_intel;
             self.cached_stats = self.db.stats();
             self.db_cache_dirty = false;
             self.last_db_cache_ms = now;
@@ -5696,8 +5943,36 @@ impl EngineCore {
             lobby_scan_active: false,
             lobby_scan_done: 0,
             lobby_scan_total: 0,
+            watchlist_card_intel: self.cached_watchlist_intel.clone(),
             perf: PerfTelemetrySnapshot::default(),
         }
+    }
+}
+
+#[derive(Clone)]
+struct SnapshotPublisher {
+    api: Arc<VrcApiClient>,
+    lobby_scan_active: Arc<AtomicBool>,
+    lobby_scan_done: Arc<AtomicUsize>,
+    lobby_scan_total: Arc<AtomicUsize>,
+    telemetry: Arc<crate::telemetry::TelemetryMonitor>,
+    latest_snapshot: Arc<Mutex<Arc<Snapshot>>>,
+}
+
+impl SnapshotPublisher {
+    fn publish(&self, c: &mut EngineCore) -> Arc<Snapshot> {
+        let mut snap = c.snapshot();
+        snap.api_offline_mode = self.api.is_offline_mode();
+        snap.api_cooldown_secs = self.api.cooldown_remaining_secs();
+        snap.api_req_per_min = self.api.requests_in_last_minute();
+        snap.api_max_req_per_min = self.api.max_requests_per_minute();
+        snap.lobby_scan_active = self.lobby_scan_active.load(Ordering::Relaxed);
+        snap.lobby_scan_done = self.lobby_scan_done.load(Ordering::Relaxed);
+        snap.lobby_scan_total = self.lobby_scan_total.load(Ordering::Relaxed);
+        snap.perf = self.telemetry.snapshot();
+        let arc = Arc::new(snap);
+        *self.latest_snapshot.lock().unwrap() = Arc::clone(&arc);
+        arc
     }
 }
 
@@ -5714,6 +5989,7 @@ pub struct SentinelEngine {
     lobby_scan_failed_uids: Arc<Mutex<HashSet<String>>>,
     web_server: Arc<Mutex<Option<crate::web_server::RemoteWebServerHandle>>>,
     telemetry: Arc<crate::telemetry::TelemetryMonitor>,
+    latest_snapshot: Arc<Mutex<Arc<Snapshot>>>,
 }
 
 impl SentinelEngine {
@@ -5779,6 +6055,16 @@ impl SentinelEngine {
             let _ = db.save_settings(&settings);
         }
 
+        // One-time Celeste-speed upgrade & startup scale repair
+        if auto_import_legacy && !settings.settings_celeste_speed_v1 {
+            settings.api_rate_limit_ms = 100;
+            settings.api_max_req_per_min = 600;
+            settings.ui_scale = 1.0;
+            settings.scan_pronouns_and_status = true;
+            settings.settings_celeste_speed_v1 = true;
+            let _ = db.save_settings(&settings);
+        }
+
         let mut startup_msg = None;
         if auto_import_legacy && db.get_meta_flag("auto_imported_electron_v1").is_none() {
             if let Ok(appdata) = std::env::var("APPDATA") {
@@ -5822,12 +6108,8 @@ impl SentinelEngine {
             }
         }
 
-        let initial_analytics = db.get_analytics_bundle();
-        let initial_vrc_config = if auto_import_legacy {
-            vrc_system::read_vrc_config_and_cache()
-        } else {
-            VrcConfigSettings::default()
-        };
+        let initial_analytics = AnalyticsBundle::default();
+        let initial_vrc_config = VrcConfigSettings::default();
         let mut speech_hub = SpeechEngineHub::new();
         let whisper_dl = WhisperDownloadManager::new();
         let whisper_models_cache = speech::list_whisper_model_statuses();
@@ -5849,11 +6131,7 @@ impl SentinelEngine {
             }
         }
         let log_dir = PathBuf::from(&settings.vrc_log_dir);
-        let tts_voices = if auto_import_legacy {
-            win32::list_tts_voices()
-        } else {
-            Vec::new()
-        };
+        let tts_voices = Vec::new();
 
         let core = Arc::new(Mutex::new(EngineCore {
             app_data_dir,
@@ -6002,6 +6280,7 @@ impl SentinelEngine {
             ai_busy_status: None,
             ai_in_flight_keys: HashSet::new(),
             cached_stats: (0, 0, 0, 0, 0, 0),
+            cached_watchlist_intel: HashMap::new(),
         }));
 
         {
@@ -6021,6 +6300,28 @@ impl SentinelEngine {
             Arc::new(crate::telemetry::TelemetryMonitor::disabled())
         };
 
+        let init_snap = {
+            let mut c = core.lock().unwrap();
+            c.db_cache_dirty = true;
+            let mut s = c.snapshot();
+            s.api_offline_mode = api.is_offline_mode();
+            s.api_cooldown_secs = api.cooldown_remaining_secs();
+            s.api_req_per_min = api.requests_in_last_minute();
+            s.api_max_req_per_min = api.max_requests_per_minute();
+            s.perf = telemetry.snapshot();
+            s
+        };
+        let latest_snapshot = Arc::new(Mutex::new(Arc::new(init_snap)));
+
+        let publisher = SnapshotPublisher {
+            api: api.clone(),
+            lobby_scan_active: lobby_scan_active.clone(),
+            lobby_scan_done: lobby_scan_done.clone(),
+            lobby_scan_total: lobby_scan_total.clone(),
+            telemetry: telemetry.clone(),
+            latest_snapshot: latest_snapshot.clone(),
+        };
+
         let engine = Self {
             core: core.clone(),
             api: api.clone(),
@@ -6033,12 +6334,13 @@ impl SentinelEngine {
             lobby_scan_failed_uids: lobby_scan_failed_uids.clone(),
             web_server: Arc::new(Mutex::new(None)),
             telemetry,
+            latest_snapshot,
         };
 
         if auto_import_legacy {
             engine.sync_remote_web_server();
             let offline_start = core.lock().unwrap().settings.api_offline_mode;
-            Self::spawn_api_worker(core.clone(), api.clone(), bg_tx.clone(), bg_rx);
+            Self::spawn_api_worker(core.clone(), api.clone(), bg_tx.clone(), bg_rx, publisher.clone());
             Self::spawn_lobby_scanner(
                 core,
                 api,
@@ -6049,7 +6351,9 @@ impl SentinelEngine {
                 lobby_scan_done,
                 lobby_scan_total,
                 lobby_scan_failed_uids,
+                publisher,
             );
+            let _ = bg_tx.send(BgCmd::RefreshStartupEnv);
             if !offline_start {
                 let _ = bg_tx.send(BgCmd::RestoreSession);
             }
@@ -6077,6 +6381,7 @@ impl SentinelEngine {
         lobby_scan_done: Arc<AtomicUsize>,
         lobby_scan_total: Arc<AtomicUsize>,
         lobby_scan_failed_uids: Arc<Mutex<HashSet<String>>>,
+        publisher: SnapshotPublisher,
     ) {
         std::thread::Builder::new()
             .name("vrc-lobby-scanner".to_string())
@@ -6111,7 +6416,7 @@ impl SentinelEngine {
                             let api_ref = &api;
                             let h = s.spawn(move || {
                                 let tx_owned = stream_tx;
-                                api_ref.fetch_lobby_profiles_batch(targets, 3, force, &tx_owned);
+                                api_ref.fetch_lobby_profiles_batch(targets, 5, force, &tx_owned);
                             });
                             let mut done = 0usize;
                             while let Ok((pkey, resolved_uid, dn, prof_opt)) = stream_rx.recv() {
@@ -6122,16 +6427,21 @@ impl SentinelEngine {
                                     if let Some(ref ru) = resolved_uid {
                                         lobby_scan_failed_uids.lock().unwrap().remove(&ru.to_ascii_lowercase());
                                     }
+                                    lobby_scan_failed_uids.lock().unwrap().remove(&pkey.to_ascii_lowercase());
                                     c.apply_enriched_profile(prof, &bg_tx);
                                     c.status_message = Some(format!(
                                         "Scanning lobby profiles ({}/{})...",
                                         done, total
                                     ));
+                                    if done % 2 == 0 || done == total {
+                                        let _ = publisher.publish(&mut c);
+                                    }
                                 } else if !api.is_offline_mode() && api.cooldown_remaining_secs() == 0 {
-                                    let fkey = resolved_uid
-                                        .unwrap_or_else(|| pkey.clone())
-                                        .to_ascii_lowercase();
-                                    lobby_scan_failed_uids.lock().unwrap().insert(fkey);
+                                    // Only skip unresolved display names for the instance; transient resolved-UID
+                                    // failures recover cleanly on next pass (404s are cached inside VrcApiClient).
+                                    if resolved_uid.is_none() {
+                                        lobby_scan_failed_uids.lock().unwrap().insert(pkey.to_ascii_lowercase());
+                                    }
                                     let _ = dn;
                                 }
                             }
@@ -6148,6 +6458,7 @@ impl SentinelEngine {
                                 total,
                                 rem
                             ));
+                            let _ = publisher.publish(&mut c);
                             break;
                         } else {
                             c.status_message = Some(format!(
@@ -6155,6 +6466,7 @@ impl SentinelEngine {
                                 lobby_scan_done.load(Ordering::Relaxed),
                                 total
                             ));
+                            let _ = publisher.publish(&mut c);
                         }
                         force = false;
                         if !lobby_scan_rescan.load(Ordering::SeqCst) {
@@ -6162,6 +6474,9 @@ impl SentinelEngine {
                         }
                     }
                     lobby_scan_active.store(false, Ordering::SeqCst);
+                    if let Ok(mut c) = core.lock() {
+                        let _ = publisher.publish(&mut c);
+                    }
                 }
             })
             .ok();
@@ -6172,6 +6487,7 @@ impl SentinelEngine {
         api: Arc<VrcApiClient>,
         bg_tx: Sender<BgCmd>,
         bg_rx: Receiver<BgCmd>,
+        publisher: SnapshotPublisher,
     ) {
         std::thread::Builder::new()
             .name("vrc-api-worker".to_string())
@@ -8275,6 +8591,123 @@ impl SentinelEngine {
                                 }
                             }
                         }
+                        BgCmd::RefreshStartupEnv => {
+                            let voices = win32::list_tts_voices();
+                            let vrc_cfg = vrc_system::read_vrc_config_and_cache();
+                            let mut c = core.lock().unwrap();
+                            c.tts_voices = voices;
+                            c.vrc_config = vrc_cfg;
+                            c.analytics_cache = c.db.get_analytics_bundle();
+                            c.last_analytics_refresh_ms = EngineCore::now_ms();
+                            c.last_vrc_config_refresh_ms = EngineCore::now_ms();
+                        }
+                        BgCmd::FetchFileAnalysis {
+                            file_id,
+                            version,
+                            qualifier,
+                        } => {
+                            if let Some(ana) = api.fetch_avatar_bundle_analysis(
+                                &file_id,
+                                version,
+                                qualifier.as_deref(),
+                            ) {
+                                if let Some(av_name) = ana.avatar_name.as_deref() {
+                                    let av_norm = av_name.trim().to_ascii_lowercase();
+                                    let size_mb = ana
+                                        .file_size_bytes
+                                        .map(|b| (b as f64) / (1024.0 * 1024.0));
+                                    let mut c = core.lock().unwrap();
+                                    let matched: Vec<String> = c
+                                        .players
+                                        .iter()
+                                        .filter(|(_, p)| {
+                                            p.current_avatar_name
+                                                .as_deref()
+                                                .map(|n| n.trim().to_ascii_lowercase() == av_norm)
+                                                .unwrap_or(false)
+                                        })
+                                        .map(|(k, _)| k.clone())
+                                        .collect();
+                                    for k in matched {
+                                        if let Some(p) = c.players.get_mut(&k) {
+                                            if p.last_avatar_size_mb.is_none() {
+                                                p.last_avatar_size_mb = size_mb;
+                                            }
+                                            if p.last_avatar_particles.is_none() {
+                                                p.last_avatar_particles = ana.particle_systems;
+                                            }
+                                            if p.last_avatar_audio_sources.is_none() {
+                                                p.last_avatar_audio_sources = ana.audio_sources;
+                                            }
+                                            if let Some(ref perf) = ana.performance_rating {
+                                                if !perf.eq_ignore_ascii_case("Unknown")
+                                                    && perf.eq_ignore_ascii_case("VeryPoor")
+                                                    && p.recent_avatar_notice.is_none()
+                                                {
+                                                    let tag = format!(
+                                                        "Bundle Perf: VeryPoor{}",
+                                                        size_mb
+                                                            .map(|m| format!(" ({:.1} MB)", m))
+                                                            .unwrap_or_default()
+                                                    );
+                                                    p.recent_avatar_notice = Some(tag);
+                                                }
+                                            }
+                                        }
+                                        c.refresh_live_player_intel(&k);
+                                    }
+                                    if let Some(ref perf) = ana.performance_rating {
+                                        let _ = c.db.record_avatar(&AvatarHistoryRecord {
+                                            id: format!("bundle-{}-{}", file_id, version),
+                                            timestamp: EngineCore::now_ms(),
+                                            avatar_id: None,
+                                            avatar_name: av_name.to_string(),
+                                            author_name: ana.owner_id.clone(),
+                                            wearer_display_name: None,
+                                            wearer_user_id: None,
+                                            size_mb,
+                                            particle_systems: ana.particle_systems,
+                                            colliders: None,
+                                            audio_sources: ana.audio_sources,
+                                            perf_rank: Some(perf.clone()),
+                                        });
+                                    }
+                                    c.db_cache_dirty = true;
+                                }
+                            }
+                        }
+                        BgCmd::FetchMutualsOnly {
+                            user_key,
+                            user_id,
+                            display_name,
+                        } => {
+                            let (mf_cnt, mg_cnt, mf, mg) = api.fetch_mutuals_only(&user_id);
+                            let mut c = core.lock().unwrap();
+                            c.lobby_scan_in_flight.remove(&format!("mut:{}", user_id));
+                            if mf_cnt.is_some() || mg_cnt.is_some() {
+                                let groups_cur = c
+                                    .players
+                                    .get(&user_key)
+                                    .map(|p| p.groups.clone())
+                                    .unwrap_or_default();
+                                let _ = c
+                                    .db
+                                    .save_player_groups_and_mutuals(&user_id, &groups_cur, &mf, &mg);
+                                if let Some(p) = c.players.get_mut(&user_key) {
+                                    p.mutual_friends_count = mf_cnt;
+                                    p.mutual_groups_count = mg_cnt;
+                                    p.mutual_friends = mf;
+                                    p.mutual_groups = mg;
+                                }
+                                c.refresh_live_player_intel(&user_key);
+                                c.db_cache_dirty = true;
+                            } else {
+                                let _ = display_name;
+                            }
+                        }
+                    }
+                    if let Ok(mut c) = core.lock() {
+                        let _ = publisher.publish(&mut c);
                     }
                 }
             })
@@ -8286,6 +8719,9 @@ impl SentinelEngine {
         std::thread::Builder::new()
             .name("vrc-sentinel-loop".to_string())
             .spawn(move || {
+                // Paint Frame 1 immediately from initial snapshot BEFORE initial log catch-up runs.
+                eng.publish_snapshot();
+                ctx.request_repaint();
                 if eng.tick_poll(true) {
                     ctx.request_repaint();
                 }
@@ -8554,14 +8990,17 @@ impl SentinelEngine {
         let has_active_overlay = !core.join_banners.is_empty()
             || !core.dispatcher.active_popups.is_empty()
             || core.pending_reconnect.is_some();
+        if had_events || check_proc || has_active_overlay || has_speech_live || core.db_cache_dirty {
+            let _ = self.publish_snapshot_from_core(&mut core);
+        }
         drop(core);
         self.telemetry
             .update_context(telemetry_pid, telemetry_region.as_deref());
         had_events || check_proc || has_active_overlay || has_speech_live || telemetry_pid.is_some()
     }
 
-    pub fn get_snapshot(&self) -> Snapshot {
-        let mut snap = self.core.lock().unwrap().snapshot();
+    fn publish_snapshot_from_core(&self, c: &mut EngineCore) -> Arc<Snapshot> {
+        let mut snap = c.snapshot();
         snap.api_offline_mode = self.api.is_offline_mode();
         snap.api_cooldown_secs = self.api.cooldown_remaining_secs();
         snap.api_req_per_min = self.api.requests_in_last_minute();
@@ -8570,7 +9009,24 @@ impl SentinelEngine {
         snap.lobby_scan_done = self.lobby_scan_done.load(Ordering::Relaxed);
         snap.lobby_scan_total = self.lobby_scan_total.load(Ordering::Relaxed);
         snap.perf = self.telemetry.snapshot();
-        snap
+        let arc = Arc::new(snap);
+        *self.latest_snapshot.lock().unwrap() = Arc::clone(&arc);
+        arc
+    }
+
+    pub fn publish_snapshot(&self) -> Arc<Snapshot> {
+        let mut c = self.core.lock().unwrap();
+        self.publish_snapshot_from_core(&mut c)
+    }
+
+    /// Lock-free UI snapshot accessor: returns the latest prebuilt `Arc<Snapshot>` without
+    /// ever blocking on `EngineCore` while background workers parse logs or touch SQLite.
+    pub fn get_snapshot_arc(&self) -> Arc<Snapshot> {
+        self.latest_snapshot.lock().unwrap().clone()
+    }
+
+    pub fn get_snapshot(&self) -> Snapshot {
+        (*self.get_snapshot_arc()).clone()
     }
 
     // ---- Notes & Custom Tags & Search ----
@@ -8636,6 +9092,7 @@ impl SentinelEngine {
             core.refresh_all_live_notes();
             core.status_message = Some(format!("Saved persistent note for {}", entity_name));
         }
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn delete_note(&self, id: &str) {
@@ -8644,6 +9101,7 @@ impl SentinelEngine {
             core.refresh_all_live_notes();
             core.status_message = Some("Deleted persistent note".to_string());
         }
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn set_encounter_note(&self, user_key: &str, user_id: Option<&str>, display_name: &str, note: &str) {
@@ -8651,18 +9109,21 @@ impl SentinelEngine {
         let _ = core.db.set_encounter_note(user_key, user_id, display_name, note);
         core.refresh_all_live_notes();
         core.status_message = Some(format!("Saved persistent encounter note for {}", display_name));
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn upsert_custom_tag(&self, tag: CustomTag) {
         let mut core = self.core.lock().unwrap();
         let _ = core.db.upsert_custom_tag(tag);
         core.refresh_all_live_notes();
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn delete_custom_tag(&self, id: &str) {
         let mut core = self.core.lock().unwrap();
         core.db.delete_custom_tag(id);
         core.refresh_all_live_notes();
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn attach_entity_tag(
@@ -8679,12 +9140,14 @@ impl SentinelEngine {
             .add_entity_tag(entity_type, entity_id, entity_name, tag_name, color);
         core.refresh_all_live_notes();
         core.status_message = Some(format!("Tagged {} with {}", entity_name, tag_name));
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn detach_entity_tag(&self, entity_type: NoteEntityType, entity_id: &str, tag_name: &str) {
         let mut core = self.core.lock().unwrap();
         core.db.remove_entity_tag(entity_type, entity_id, tag_name);
         core.refresh_all_live_notes();
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn list_tags_for_entity(
@@ -8794,6 +9257,7 @@ impl SentinelEngine {
             core.db_cache_dirty = true;
             core.status_message = Some(format!("Saved watchlist entry for {}", name));
         }
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn delete_watchlist(&self, id: &str) {
@@ -8802,6 +9266,7 @@ impl SentinelEngine {
         core.refresh_all_live_notes();
         core.recompute_bot_raid_scores(None, true);
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     /// Removes previously auto-generated Bot/Raid watchlist entries (tagged `AutoDetected` /
@@ -8832,6 +9297,7 @@ impl SentinelEngine {
             "Purged {} auto-generated [BotRaid] watchlist entries (manual flags & notes kept).",
             removed
         ));
+        let _ = self.publish_snapshot_from_core(&mut core);
         removed
     }
 
@@ -8839,12 +9305,14 @@ impl SentinelEngine {
         let mut core = self.core.lock().unwrap();
         let _ = core.db.upsert_watchlist_subscription(sub);
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn delete_subscription(&self, id: &str) {
         let mut core = self.core.lock().unwrap();
         core.db.delete_watchlist_subscription(id);
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn sync_subscription_now(&self, id: &str) {
@@ -8856,6 +9324,7 @@ impl SentinelEngine {
         let _ = core.db.acknowledge_alert(id);
         core.dispatcher.dismiss_popup(id);
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn acknowledge_all_alerts(&self) {
@@ -8967,6 +9436,7 @@ impl SentinelEngine {
         core.osc_ticker_last_sent_ms = 0;
         core.db_cache_dirty = true;
         core.status_message = Some("Settings saved".to_string());
+        let _ = self.publish_snapshot_from_core(&mut core);
         drop(core);
         if ticker_turned_off {
             let _ = osc::clear_chatbox_osc(&next_eff.osc_target_host, next_eff.osc_target_port);
@@ -8993,7 +9463,9 @@ impl SentinelEngine {
         core.settings = s;
         core.db.acknowledge_alerts_for_user(user_id, display_name);
         core.refresh_all_live_notes();
+        core.db_cache_dirty = true;
         core.status_message = Some(format!("Trusted / muted alerts for {}", display_name));
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn untrust_user(&self, user_id: Option<&str>, display_name: &str) {
@@ -9007,7 +9479,9 @@ impl SentinelEngine {
         let _ = core.db.save_settings(&s);
         core.settings = s;
         core.refresh_all_live_notes();
+        core.db_cache_dirty = true;
         core.status_message = Some(format!("Removed trust exemption for {}", display_name));
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn upsert_automod_rule(&self, rule: AutoModRule) {
@@ -9015,6 +9489,7 @@ impl SentinelEngine {
         core.db.upsert_automod_rule(rule);
         core.cached_automod_rules = core.db.list_automod_rules();
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn delete_automod_rule(&self, id: &str) {
@@ -9022,22 +9497,26 @@ impl SentinelEngine {
         core.db.delete_automod_rule(id);
         core.cached_automod_rules = core.db.list_automod_rules();
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn ack_moderation_incident(&self, id: &str) {
         let mut core = self.core.lock().unwrap();
         core.db.ack_moderation_incident(id);
         core.db_cache_dirty = true;
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn clear_database(&self, keep_auth: bool, keep_settings: bool) {
         let mut core = self.core.lock().unwrap();
         let res = core.db.clear_entire_database(keep_auth, keep_settings);
         core.refresh_all_live_notes();
+        core.db_cache_dirty = true;
         core.status_message = Some(match res {
             Ok(n) => format!("Cleared local database ({} rows wiped).", n),
             Err(e) => format!("Clear database failed: {}", e),
         });
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn clear_alerts_only(&self) {
@@ -9052,6 +9531,7 @@ impl SentinelEngine {
                 core.status_message = Some(format!("Failed to clear alerts: {}", e));
             }
         }
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn trigger_speaker_trace_now(&self, snippet: String, keywords: Vec<String>) {
@@ -9406,6 +9886,7 @@ impl SentinelEngine {
                 "Microphone capture is locked OFF (Game Audio Only). Unlock in Settings if needed."
                     .to_string(),
             );
+            let _ = self.publish_snapshot_from_core(&mut core);
             return;
         }
         core.settings.chatbox.stt_mic_enabled = enable;
@@ -9427,6 +9908,7 @@ impl SentinelEngine {
             core.speech_mic_hypothesis.clear();
             core.status_message = Some("Stopped Microphone Dictation".to_string());
         }
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     pub fn stop_all_audio_capture(&self) {
@@ -9442,6 +9924,7 @@ impl SentinelEngine {
         let _ = core.db.save_settings(&s_clone);
         core.status_message =
             Some("Stopped ALL audio capture (Speaker Hearing & Mic off).".to_string());
+        let _ = self.publish_snapshot_from_core(&mut core);
     }
 
     /// Terminates all spawned background workers cleanly when Angel Vision exits.
@@ -9758,120 +10241,13 @@ impl SentinelEngine {
     /// multi-person clusters, shared instances, notes, tags, encounters) for a Watchlist user card!
     pub fn get_watchlist_card_intel(&self, entry: &WatchlistEntry) -> WatchlistCardIntel {
         let mut core = self.core.lock().unwrap();
-        let uid_opt = if entry.target_value.starts_with("usr_") {
-            Some(entry.target_value.clone())
-        } else {
-            core.db
-                .get_encounter_by_user_id_or_name(None, &entry.display_name)
-                .and_then(|e| e.user_id)
-        };
-        let ukey = uid_opt
-            .as_deref()
-            .map(norm_key)
-            .unwrap_or_else(|| norm_key(&entry.display_name));
-
-        // If currently in live instance, pull live player intel directly!
-        let live_match = core.players.values().find(|p| {
-            uid_opt
-                .as_deref()
-                .and_then(|u| p.user_id.as_deref().map(|pu| pu.eq_ignore_ascii_case(u)))
-                .unwrap_or(false)
-                || p.display_name.eq_ignore_ascii_case(&entry.display_name)
-        }).cloned();
-
-        let (groups, mf, mg) = if let Some(ref lp) = live_match {
-            (lp.groups.clone(), lp.mutual_friends.clone(), lp.mutual_groups.clone())
-        } else if let Some(ref u) = uid_opt {
-            core.db.get_cached_player_intel(u)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-
-        let enc = core
-            .db
-            .get_encounter_by_user_id_or_name(uid_opt.as_deref(), &entry.display_name);
         let wl_all = core.db.list_watchlist();
-        let assoc_targets = core.build_watchlist_associate_targets(&wl_all, uid_opt.as_deref());
-        let associate_links = detect_associate_links_from_intel(
-            uid_opt.as_deref(),
-            &entry.display_name,
-            &groups,
-            &mf,
-            &mg,
-            &assoc_targets,
-        );
-        let co_links = core
-            .db
-            .get_co_instance_links(&ukey, uid_opt.as_deref(), 20);
         let local_uid = core
             .instance
             .local_user_id
             .clone()
             .or_else(|| core.auth.user_id.clone());
-        let co_clusters = core.db.get_co_instance_clusters_for_user(
-            &ukey,
-            uid_opt.as_deref(),
-            2,
-            local_uid.as_deref(),
-        );
-        let shared_instances =
-            core.db
-                .list_user_shared_instances(&ukey, uid_opt.as_deref(), 15);
-        let notes = core
-            .db
-            .notes_for_user(uid_opt.as_deref(), Some(&ukey), Some(&entry.display_name));
-        let entity_tags = core.db.list_entity_tags(
-            Some(NoteEntityType::User),
-            uid_opt.as_deref().or(Some(&ukey)),
-            Some(&entry.display_name),
-        );
-        let is_friend = live_match.as_ref().map(|p| p.is_friend).unwrap_or_else(|| {
-            uid_opt
-                .as_deref()
-                .map(|u| core.friends.iter().any(|f| f.id.eq_ignore_ascii_case(u)))
-                .unwrap_or(false)
-        });
-        let trust_rank = live_match
-            .as_ref()
-            .and_then(|p| p.trust_rank.clone())
-            .or_else(|| enc.as_ref().and_then(|e| e.trust_rank.clone()));
-        let account_age_days = live_match
-            .as_ref()
-            .and_then(|p| p.account_age_days)
-            .or_else(|| {
-                enc.as_ref()
-                    .and_then(|e| e.account_created_at.as_deref())
-                    .and_then(|d| detection::compute_account_age_days(Some(d)))
-            });
-
-        WatchlistCardIntel {
-            user_id: uid_opt,
-            display_name: entry.display_name.clone(),
-            is_online: live_match.is_some()
-                || matches!(entry.last_known_state.as_str(), "online" | "active" | "in_instance"),
-            is_in_instance: live_match.is_some(),
-            is_friend,
-            trust_rank,
-            account_age_days,
-            encounter_count: live_match
-                .as_ref()
-                .map(|p| p.encounter_count)
-                .or_else(|| enc.as_ref().map(|e| e.encounter_count))
-                .unwrap_or(0),
-            last_avatar_name: live_match
-                .as_ref()
-                .and_then(|p| p.current_avatar_name.clone())
-                .or_else(|| enc.as_ref().and_then(|e| e.last_avatar_name.clone())),
-            groups,
-            mutual_friends: mf,
-            mutual_groups: mg,
-            associate_links,
-            co_links,
-            co_clusters,
-            shared_instances,
-            notes,
-            entity_tags,
-        }
+        core.build_watchlist_card_intel_inner(entry, &wl_all, local_uid.as_deref())
     }
 
     pub fn toggle_player_shield(&self, uid: &str, mtype: &str, currently_active: bool) {
@@ -10714,6 +11090,7 @@ impl SentinelEngine {
             c.cached_incidents = c.db.list_moderation_incidents(150);
             c.db_cache_dirty = true;
         }
+        let _ = self.publish_snapshot_from_core(&mut c);
     }
 
     /// Sends an optional discouraging OSC warning + records a persistent `mod_warn`
@@ -10816,6 +11193,7 @@ impl SentinelEngine {
                 dn,
                 if ack_after { ", acked" } else { ", click Ack when done" }
             ));
+            let _ = self.publish_snapshot_from_core(&mut c);
         }
         if let Some((host, port, msg, imm, sfx)) = send_args {
             let _ = osc::send_chatbox_osc_ex(&host, port, &msg, imm, sfx);
@@ -10852,6 +11230,7 @@ impl SentinelEngine {
                 c.status_message = Some(format!("Hotkey error: {}", e));
             }
         }
+        let _ = self.publish_snapshot_from_core(&mut c);
     }
 
     pub fn clear_keyword_mod_hits(&self, channel: Option<&str>) {
@@ -10862,6 +11241,7 @@ impl SentinelEngine {
             c.keyword_mod_hits.clear();
             c.keyword_strikes.clear();
         }
+        let _ = self.publish_snapshot_from_core(&mut c);
     }
 
     pub fn assign_keyword_hit_speaker(
@@ -10922,6 +11302,7 @@ impl SentinelEngine {
             "Attributed keyword hit to {} (strike {}x/{}x)",
             display_name, strikes, thresh
         ));
+        let _ = self.publish_snapshot_from_core(&mut c);
     }
 
     #[cfg(test)]
@@ -10929,6 +11310,7 @@ impl SentinelEngine {
         let mut c = self.core.lock().unwrap();
         let now = EngineCore::now_ms();
         c.visible_nametags_recent.insert(user_key.to_string(), now);
+        let _ = self.publish_snapshot_from_core(&mut c);
     }
 
     #[cfg(test)]
@@ -10941,14 +11323,16 @@ impl SentinelEngine {
         display_name: &str,
     ) -> bool {
         let mut c = self.core.lock().unwrap();
-        c.evaluate_text_for_keyword_and_mod_alerts(
+        let hit = c.evaluate_text_for_keyword_and_mod_alerts(
             text,
             source_code,
             source_label,
             user_id,
             display_name,
             Some(&self.bg_tx),
-        )
+        );
+        let _ = self.publish_snapshot_from_core(&mut c);
+        hit
     }
 
     pub fn regenerate_remote_web_token(&self) -> String {

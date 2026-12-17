@@ -897,6 +897,34 @@ fn render_roster_tab(
                                 .color(ACCENT_CYAN),
                         );
                     }
+                    if let Some(pn) = p.pronouns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let pn_flag = p.flag_reasons.iter().find(|f| f.code == "pronoun_flagged");
+                        let pn_col = pn_flag
+                            .map(|f| theme::sev_color(f.severity))
+                            .unwrap_or(ACCENT_CYAN);
+                        let pn_txt = if pn_flag.is_some() {
+                            format!("⚠ Pronouns: {}", theme::truncate_ellipsis(pn, 32))
+                        } else {
+                            format!("Pronouns: {}", theme::truncate_ellipsis(pn, 28))
+                        };
+                        theme::badge_pill(ui, &pn_txt, pn_col);
+                    }
+                    if let Some(st) = p
+                        .status_description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let st_flag = p.flag_reasons.iter().find(|f| f.code == "status_flagged");
+                        let st_col = st_flag
+                            .map(|f| theme::sev_color(f.severity))
+                            .unwrap_or(TEXT_MUTED);
+                        ui.label(
+                            RichText::new(format!("• Status: \"{}\"", theme::truncate_ellipsis(st, 56)))
+                                .size(10.5)
+                                .color(st_col),
+                        );
+                    }
                 });
 
                 // ROW 3: Custom Tag Chips (+ inline Tag picker)

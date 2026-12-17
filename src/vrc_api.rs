@@ -2,8 +2,8 @@ use crate::detection::{
     compute_account_age_days, compute_trust_rank, extract_trailing_4hex, unescape_vrc_log_display_name,
 };
 use crate::models::{
-    AuthSessionState, AuthStatus, DeviceLoginInfo, GroupAuditEntry, GroupBanEntry,
-    GroupInstanceItem, GroupMemberScanRow, ManagedGroupSummary, MutualEntityRef,
+    AuthSessionState, AuthStatus, AvatarBundleAnalysis, DeviceLoginInfo, GroupAuditEntry,
+    GroupBanEntry, GroupInstanceItem, GroupMemberScanRow, ManagedGroupSummary, MutualEntityRef,
     PlayerDetailProfile, PlayerGroupSummary, VrcAvatarModeration, VrcBlockedGroup,
     VrcCalendarEvent, VrcFavoriteItem, VrcFriend, VrcGroupInvite, VrcInviteMessage,
     VrcModerationReport, VrcNotificationItem, VrcOwnAvatarItem, VrcPlayerModeration, VrcPrintItem,
@@ -110,10 +110,60 @@ struct ProfileCacheEntry {
     fetched_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct GroupListCacheEntry {
+    groups: Vec<PlayerGroupSummary>,
+    fetched_at: Instant,
+}
+
+/// Celeste-style global token bucket (`10.0 req/s`, `20.0` burst) smoothing
+/// outbound VRChat traffic while absorbing brief bursts instantaneously.
+#[derive(Debug)]
+struct VrcTokenBucket {
+    available: f64,
+    max_permits: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl VrcTokenBucket {
+    fn new(permits_per_sec: f64, burst: f64) -> Self {
+        let max_permits = burst.max(1.0);
+        Self {
+            available: max_permits,
+            max_permits,
+            refill_per_sec: permits_per_sec.max(0.05),
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn reconfigure(&mut self, permits_per_sec: f64, burst: f64) {
+        self.max_permits = burst.max(1.0);
+        self.refill_per_sec = permits_per_sec.max(0.05);
+        self.available = self.available.min(self.max_permits);
+    }
+
+    fn try_take_or_wait(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.available = (self.available + elapsed * self.refill_per_sec).min(self.max_permits);
+            self.last_refill = now;
+        }
+        if self.available >= 1.0 {
+            self.available -= 1.0;
+            None
+        } else {
+            let needed_secs = (1.0 - self.available) / self.refill_per_sec;
+            Some(Duration::from_secs_f64(needed_secs).max(Duration::from_millis(5)))
+        }
+    }
+}
+
 pub struct VrcApiClient {
     agent: Agent,
     cookies: Mutex<BTreeMap<String, String>>,
-    rate_gate: Mutex<Instant>,
+    token_bucket: Mutex<VrcTokenBucket>,
     recent_requests: Mutex<VecDeque<Instant>>,
     cooldown_until: Mutex<Option<Instant>>,
     offline_mode: AtomicBool,
@@ -121,6 +171,9 @@ pub struct VrcApiClient {
     max_req_per_min: AtomicUsize,
     world_cache: Mutex<HashMap<String, WorldCacheEntry>>,
     profile_cache: Mutex<HashMap<String, ProfileCacheEntry>>,
+    groups_cache: Mutex<HashMap<String, GroupListCacheEntry>>,
+    file_analysis_cache: Mutex<HashMap<String, Option<AvatarBundleAnalysis>>>,
+    known_404s: Mutex<HashMap<String, Instant>>,
     my_groups_cache: Mutex<Option<(Instant, Vec<ManagedGroupSummary>)>>,
     pub auth_state: Mutex<AuthSessionState>,
     ws_stop: Mutex<Option<Arc<AtomicBool>>>,
@@ -134,10 +187,10 @@ impl VrcApiClient {
         let cfg = Config::builder()
             .tls_config(tls)
             .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(8)))
-            .timeout_recv_response(Some(Duration::from_secs(16)))
-            .timeout_recv_body(Some(Duration::from_secs(16)))
-            .timeout_global(Some(Duration::from_secs(24)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(45)))
+            .timeout_recv_body(Some(Duration::from_secs(45)))
+            .timeout_global(Some(Duration::from_secs(45)))
             .user_agent(USER_AGENT)
             .build();
         let agent = cfg.new_agent();
@@ -156,14 +209,17 @@ impl VrcApiClient {
         Self {
             agent,
             cookies: Mutex::new(map),
-            rate_gate: Mutex::new(Instant::now() - Duration::from_secs(5)),
+            token_bucket: Mutex::new(VrcTokenBucket::new(10.0, 20.0)),
             recent_requests: Mutex::new(VecDeque::new()),
             cooldown_until: Mutex::new(None),
             offline_mode: AtomicBool::new(false),
-            min_gap_ms: AtomicU64::new(420),
-            max_req_per_min: AtomicUsize::new(55),
+            min_gap_ms: AtomicU64::new(100),
+            max_req_per_min: AtomicUsize::new(600),
             world_cache: Mutex::new(HashMap::new()),
             profile_cache: Mutex::new(HashMap::new()),
+            groups_cache: Mutex::new(HashMap::new()),
+            file_analysis_cache: Mutex::new(HashMap::new()),
+            known_404s: Mutex::new(HashMap::new()),
             my_groups_cache: Mutex::new(None),
             auth_state: Mutex::new(AuthSessionState::default()),
             ws_stop: Mutex::new(None),
@@ -187,16 +243,45 @@ impl VrcApiClient {
     }
 
     pub fn set_rate_limits(&self, min_gap_ms: u64, max_req_per_min: usize) {
-        self.min_gap_ms
-            .store(min_gap_ms.clamp(250, 10_000), Ordering::Relaxed);
-        self.max_req_per_min
-            .store(max_req_per_min.clamp(5, 90), Ordering::Relaxed);
+        let gap = min_gap_ms.clamp(100, 10_000);
+        let rpm = max_req_per_min.clamp(10, 600);
+        self.min_gap_ms.store(gap, Ordering::Relaxed);
+        self.max_req_per_min.store(rpm, Ordering::Relaxed);
+        let rps = (1000.0 / gap as f64).min(rpm as f64 / 60.0).clamp(0.15, 10.0);
+        let burst = (rps * 2.0).clamp(2.0, 20.0);
+        if let Ok(mut b) = self.token_bucket.lock() {
+            b.reconfigure(rps, burst);
+        }
     }
 
     pub fn trigger_cooldown_secs(&self, secs: u64) {
-        let dur = Duration::from_secs(secs.clamp(15, 300));
+        let dur = Duration::from_secs(secs.clamp(1, 300));
+        let candidate = Instant::now() + dur;
         let mut guard = self.cooldown_until.lock().unwrap();
-        *guard = Some(Instant::now() + dur);
+        // Keep the longer deadline so overlapping 429s never shorten an existing wait (Celeste pattern).
+        match *guard {
+            Some(existing) if existing > candidate => {}
+            _ => *guard = Some(candidate),
+        }
+    }
+
+    fn is_known_404(&self, key: &str) -> bool {
+        let mut g = self.known_404s.lock().unwrap();
+        if let Some(at) = g.get(key) {
+            if at.elapsed() < Duration::from_secs(86_400) {
+                return true;
+            }
+            g.remove(key);
+        }
+        false
+    }
+
+    fn mark_known_404(&self, key: &str) {
+        let mut g = self.known_404s.lock().unwrap();
+        if g.len() > 2000 {
+            g.clear();
+        }
+        g.insert(key.to_string(), Instant::now());
     }
 
     pub fn cooldown_remaining_secs(&self) -> u64 {
@@ -270,28 +355,46 @@ impl VrcApiClient {
         changed
     }
 
-    fn sleep_abortable(&self, dur: Duration, bypass_offline: bool) -> Result<(), String> {
+    fn is_cacheable_404_url(url: &str) -> bool {
+        url.contains("/users/")
+            || url.contains("/worlds/")
+            || url.contains("/avatars/")
+            || url.contains("/file/")
+            || url.contains("/analysis/")
+            || url.contains("/groups/")
+    }
+
+    fn sleep_abortable_opts(
+        &self,
+        dur: Duration,
+        bypass_offline: bool,
+        bypass_cooldown: bool,
+    ) -> Result<(), String> {
         let mut remaining = dur;
         while !remaining.is_zero() {
             if !bypass_offline && self.is_offline_mode() {
                 return Err("Local-Log-Only Mode active — VRChat API requests paused".to_string());
             }
-            if !bypass_offline && self.cooldown_remaining_secs() > 0 {
+            if !bypass_cooldown && self.cooldown_remaining_secs() > 0 {
                 return Err(format!(
                     "VRChat API cooldown active ({}s remaining) — skipping request",
                     self.cooldown_remaining_secs()
                 ));
             }
-            let step = remaining.min(Duration::from_millis(150));
+            let step = remaining.min(Duration::from_millis(50));
             thread::sleep(step);
             remaining = remaining.saturating_sub(step);
         }
         Ok(())
     }
 
+    fn sleep_abortable(&self, dur: Duration, bypass_offline: bool) -> Result<(), String> {
+        self.sleep_abortable_opts(dur, bypass_offline, bypass_offline)
+    }
+
     fn pace(&self, bypass_offline: bool) -> Result<(), String> {
-        // 1. Sliding 60s window wait: smoothly wait until oldest slot expires instead of tripping fake 20s errors!
-        let max_pm = self.max_req_per_min.load(Ordering::Relaxed).max(5);
+        // 1. Sliding 60s ceiling check so telemetry & user ceiling cap remain exact.
+        let max_pm = self.max_req_per_min.load(Ordering::Relaxed).max(10);
         loop {
             let wait_for = {
                 let mut q = self.recent_requests.lock().unwrap();
@@ -300,13 +403,17 @@ impl VrcApiClient {
                 while q.front().map(|t| *t < cutoff).unwrap_or(false) {
                     q.pop_front();
                 }
-                if q.len() < max_pm {
+                if bypass_offline || q.len() < max_pm {
                     None
                 } else {
                     Some(
                         q.front()
-                            .map(|t| (*t + Duration::from_secs(60)).saturating_duration_since(now) + Duration::from_millis(80))
-                            .unwrap_or_else(|| Duration::from_millis(250)),
+                            .map(|t| {
+                                (*t + Duration::from_secs(60))
+                                    .saturating_duration_since(now)
+                                    + Duration::from_millis(25)
+                            })
+                            .unwrap_or_else(|| Duration::from_millis(100)),
                     )
                 }
             };
@@ -316,21 +423,32 @@ impl VrcApiClient {
             }
         }
 
-        // 2. Reserve dispatch slot WITHOUT holding mutex across sleep so parallel workers overlap I/O cleanly!
-        let min_gap = Duration::from_millis(self.min_gap_ms.load(Ordering::Relaxed).clamp(250, 10_000));
-        let wait_until = {
-            let mut gate = self.rate_gate.lock().unwrap();
-            let now = Instant::now();
-            let scheduled = (*gate + min_gap).max(now);
-            *gate = scheduled;
-            self.recent_requests.lock().unwrap().push_back(scheduled);
-            scheduled
-        };
-        let now = Instant::now();
-        if wait_until > now {
-            self.sleep_abortable(wait_until - now, bypass_offline)?;
+        // 2. Celeste-style continuous token bucket (`10.0 req/s`, `20.0` burst) —
+        // bursts absorb instantaneously without artificial serial lockstep gaps.
+        loop {
+            if !bypass_offline && self.is_offline_mode() {
+                return Err("Local-Log-Only Mode active — VRChat API requests paused".to_string());
+            }
+            if !bypass_offline && self.cooldown_remaining_secs() > 0 {
+                return Err(format!(
+                    "VRChat API cooldown active ({}s remaining) — skipping request",
+                    self.cooldown_remaining_secs()
+                ));
+            }
+            let wait_opt = {
+                let mut bucket = self.token_bucket.lock().unwrap();
+                bucket.try_take_or_wait()
+            };
+            match wait_opt {
+                None => {
+                    self.recent_requests.lock().unwrap().push_back(Instant::now());
+                    return Ok(());
+                }
+                Some(wait_dur) => {
+                    self.sleep_abortable(wait_dur, bypass_offline)?;
+                }
+            }
         }
-        Ok(())
     }
 
     fn request_json(
@@ -340,7 +458,7 @@ impl VrcApiClient {
         extra_auth: Option<&str>,
         json_body: Option<&Value>,
     ) -> Result<(u16, Value), String> {
-        self.request_json_inner(method, url, extra_auth, json_body, 1)
+        self.request_json_inner(method, url, extra_auth, json_body, 1, false)
     }
 
     fn request_json_inner(
@@ -350,6 +468,7 @@ impl VrcApiClient {
         extra_auth: Option<&str>,
         json_body: Option<&Value>,
         retries_429: u8,
+        bypass_cooldown_once: bool,
     ) -> Result<(u16, Value), String> {
         let is_vrchat_api = url.starts_with(API_BASE);
         let is_explicit_auth = extra_auth.is_some()
@@ -361,7 +480,14 @@ impl VrcApiClient {
         if is_vrchat_api && self.is_offline_mode() && !is_explicit_auth {
             return Err("Local-Log-Only Mode active — VRChat API requests paused".to_string());
         }
-        if is_vrchat_api && !is_explicit_auth {
+        if is_vrchat_api
+            && method == "GET"
+            && Self::is_cacheable_404_url(url)
+            && self.is_known_404(url)
+        {
+            return Ok((404, Value::Null));
+        }
+        if is_vrchat_api && !is_explicit_auth && !bypass_cooldown_once {
             let rem = self.cooldown_remaining_secs();
             if rem > 0 {
                 return Err(format!(
@@ -372,7 +498,7 @@ impl VrcApiClient {
         }
 
         if is_vrchat_api {
-            self.pace(is_explicit_auth)?;
+            self.pace(is_explicit_auth || bypass_cooldown_once)?;
         }
 
         let cookie = self.cookie_header();
@@ -420,24 +546,40 @@ impl VrcApiClient {
         let status = resp.status().as_u16();
         self.ingest_set_cookies(resp.headers());
 
-        // Handle real HTTP 429 cleanly: short retry once if <= 10s, else enter global cooldown.
+        // Handle HTTP 429 cleanly (Celeste pattern): extend shared deadline to `Retry-After` (1..=300s),
+        // retry once after short backoff (<= 15s) on the active call while sibling callers hold off.
         if status == 429 {
             let raw_wait = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(5);
-            if retries_429 > 0 && raw_wait <= 10 {
-                self.sleep_abortable(Duration::from_secs(raw_wait.clamp(1, 10) + 1), is_explicit_auth)?;
-                return self.request_json_inner(method, url, extra_auth, json_body, retries_429 - 1);
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(30)
+                .clamp(1, 300);
+            self.trigger_cooldown_secs(raw_wait);
+            if retries_429 > 0 && raw_wait <= 15 {
+                self.sleep_abortable_opts(
+                    Duration::from_secs(raw_wait + 1),
+                    is_explicit_auth,
+                    true,
+                )?;
+                return self.request_json_inner(
+                    method,
+                    url,
+                    extra_auth,
+                    json_body,
+                    retries_429 - 1,
+                    true,
+                );
             }
-            let wait_s = raw_wait.clamp(15, 120);
-            self.trigger_cooldown_secs(wait_s);
             return Err(format!(
                 "VRChat returned 429 Too Many Requests — pausing all API calls for {}s",
-                wait_s
+                raw_wait
             ));
+        }
+
+        if status == 404 && is_vrchat_api && method == "GET" && Self::is_cacheable_404_url(url) {
+            self.mark_known_404(url);
         }
 
         let mut body = resp.into_body();
@@ -662,6 +804,9 @@ impl VrcApiClient {
         }
         self.cookies.lock().unwrap().clear();
         self.profile_cache.lock().unwrap().clear();
+        self.groups_cache.lock().unwrap().clear();
+        self.file_analysis_cache.lock().unwrap().clear();
+        self.known_404s.lock().unwrap().clear();
         *self.my_groups_cache.lock().unwrap() = None;
         *self.auth_state.lock().unwrap() = AuthSessionState::default();
     }
@@ -941,15 +1086,19 @@ impl VrcApiClient {
         if !force_refresh {
             if let Some(hit) = self.profile_cache.lock().unwrap().get(user_id) {
                 if hit.fetched_at.elapsed() < Duration::from_secs(2700) {
-                    return Some(hit.profile.clone());
+                    if !include_mutuals || hit.profile.mutual_friends_count.is_some() {
+                        return Some(hit.profile.clone());
+                    }
                 }
             }
         }
 
         let enc_uid = pct_encode(user_id);
-        let (200, u) = self.request_json("GET", &format!("{}/users/{}", API_BASE, enc_uid), None, None).ok()? else {
+        let user_url = format!("{}/users/{}", API_BASE, enc_uid);
+        let (status, u) = self.request_json("GET", &user_url, None, None).ok()?;
+        if status != 200 {
             return None;
-        };
+        }
 
         let loc = u.get("location").and_then(|v| v.as_str()).map(|s| s.to_string());
         let world_wid = if resolve_world {
@@ -960,9 +1109,9 @@ impl VrcApiClient {
             None
         };
 
-        // Run groups + mutual counts (+ cached/live world lookup) concurrently instead of sequentially!
+        // Run cached groups + optional mutual counts (+ world lookup) concurrently.
         let (groups, (mf_count, mg_count), world_name) = thread::scope(|s| {
-            let h_grp = s.spawn(|| self.fetch_user_groups_only(user_id));
+            let h_grp = s.spawn(|| self.fetch_user_groups_cached(user_id, force_refresh));
             let h_mut = s.spawn(|| {
                 if include_mutuals {
                     self.fetch_mutual_counts(&enc_uid)
@@ -1019,6 +1168,29 @@ impl VrcApiClient {
         Some(profile)
     }
 
+    fn fetch_user_groups_cached(&self, user_id: &str, force: bool) -> Vec<PlayerGroupSummary> {
+        if !force {
+            if let Some(hit) = self.groups_cache.lock().unwrap().get(user_id) {
+                if hit.fetched_at.elapsed() < Duration::from_secs(900) {
+                    return hit.groups.clone();
+                }
+            }
+        }
+        let groups = self.fetch_user_groups_only(user_id);
+        let mut g_cache = self.groups_cache.lock().unwrap();
+        if g_cache.len() > 1000 {
+            g_cache.clear();
+        }
+        g_cache.insert(
+            user_id.to_string(),
+            GroupListCacheEntry {
+                groups: groups.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
+        groups
+    }
+
     fn fetch_user_groups_only(&self, user_id: &str) -> Vec<PlayerGroupSummary> {
         let enc_uid = pct_encode(user_id);
         let mut groups = Vec::new();
@@ -1050,6 +1222,152 @@ impl VrcApiClient {
             }
         }
         groups
+    }
+
+    /// Stage-2 mutuals enrichment without re-fetching `/users/{id}` or `/groups`.
+    pub fn fetch_mutuals_only(
+        &self,
+        user_id: &str,
+    ) -> (Option<i64>, Option<i64>, Vec<MutualEntityRef>, Vec<MutualEntityRef>) {
+        if !self.is_authenticated()
+            || !user_id.starts_with("usr_")
+            || self.is_offline_mode()
+            || self.cooldown_remaining_secs() > 0
+        {
+            return (None, None, Vec::new(), Vec::new());
+        }
+        let enc_uid = pct_encode(user_id);
+        let (mf_count, mg_count) = self.fetch_mutual_counts(&enc_uid);
+        let (mutual_friends, mutual_groups) = if mf_count.unwrap_or(0) > 0 || mg_count.unwrap_or(0) > 0 {
+            thread::scope(|s| {
+                let h_mf = s.spawn(|| {
+                    if mf_count.unwrap_or(0) > 0 {
+                        self.fetch_mutual_friends_list(&enc_uid)
+                    } else {
+                        Vec::new()
+                    }
+                });
+                let h_mg = s.spawn(|| {
+                    if mg_count.unwrap_or(0) > 0 {
+                        self.fetch_mutual_groups_list(&enc_uid)
+                    } else {
+                        Vec::new()
+                    }
+                });
+                (
+                    h_mf.join().unwrap_or_default(),
+                    h_mg.join().unwrap_or_default(),
+                )
+            })
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if let Some(hit) = self.profile_cache.lock().unwrap().get_mut(user_id) {
+            hit.profile.mutual_friends_count = mf_count;
+            hit.profile.mutual_groups_count = mg_count;
+            hit.profile.mutual_friends = mutual_friends.clone();
+            hit.profile.mutual_groups = mutual_groups.clone();
+        }
+        (mf_count, mg_count, mutual_friends, mutual_groups)
+    }
+
+    /// Resolves exact avatar bundle metadata + performance rating from `[API] .../analysis/file_...`
+    /// log lines (`GET /file/{fileId}` + `GET /analysis/{fileId}/{version}[/{qualifier}]`), cached.
+    pub fn fetch_avatar_bundle_analysis(
+        &self,
+        file_id: &str,
+        version: u32,
+        qualifier: Option<&str>,
+    ) -> Option<AvatarBundleAnalysis> {
+        if !self.is_authenticated()
+            || !file_id.starts_with("file_")
+            || self.is_offline_mode()
+            || self.cooldown_remaining_secs() > 0
+        {
+            return None;
+        }
+        let qual = qualifier.map(str::trim).filter(|s| !s.is_empty());
+        let cache_key = format!("{}:{}:{}", file_id, version, qual.unwrap_or(""));
+        if let Some(cached) = self.file_analysis_cache.lock().unwrap().get(&cache_key) {
+            return cached.clone();
+        }
+
+        let enc_fid = pct_encode(file_id);
+        let file_url = format!("{}/file/{}", API_BASE, enc_fid);
+        let analysis_url = match qual {
+            Some(q) => format!("{}/analysis/{}/{}/{}", API_BASE, enc_fid, version, pct_encode(q)),
+            None => format!("{}/analysis/{}/{}", API_BASE, enc_fid, version),
+        };
+
+        let (file_res, analysis_res) = thread::scope(|s| {
+            let h_f = s.spawn(|| self.request_json("GET", &file_url, None, None));
+            let h_a = s.spawn(|| self.request_json("GET", &analysis_url, None, None));
+            (h_f.join().ok(), h_a.join().ok())
+        });
+
+        let mut out = AvatarBundleAnalysis {
+            file_id: file_id.to_string(),
+            version,
+            qualifier: qual.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        let mut any_ok = false;
+
+        if let Some(Ok((200, f_val))) = file_res {
+            any_ok = true;
+            let file_name = f_val.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if let Some(ref name) = file_name {
+                if let Some(after_prefix) = name.strip_prefix("Avatar - ") {
+                    if let Some(cut) = after_prefix.rfind(" - Asset bundle - ") {
+                        out.avatar_name = Some(after_prefix[..cut].to_string());
+                    }
+                }
+            }
+            out.file_name = file_name;
+            out.owner_id = f_val.get("ownerId").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if let Some(vers) = f_val.get("versions").and_then(|v| v.as_array()) {
+                let target_v = vers
+                    .iter()
+                    .find(|v| v.get("version").and_then(|n| n.as_u64()) == Some(version as u64))
+                    .or_else(|| vers.last());
+                if let Some(tv) = target_v {
+                    out.file_size_bytes = tv
+                        .pointer("/file/sizeInBytes")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| tv.get("sizeInBytes").and_then(|v| v.as_i64()));
+                }
+            }
+        }
+
+        if let Some(Ok((200, a_val))) = analysis_res {
+            any_ok = true;
+            out.performance_rating = a_val
+                .get("performanceRating")
+                .or_else(|| a_val.pointer("/performance/rating"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            out.polygons = a_val
+                .get("polygons")
+                .or_else(|| a_val.get("triangleCount"))
+                .or_else(|| a_val.pointer("/stats/polygons"))
+                .and_then(|v| v.as_i64());
+            out.particle_systems = a_val
+                .get("particleSystems")
+                .or_else(|| a_val.pointer("/stats/particleSystems"))
+                .and_then(|v| v.as_i64());
+            out.audio_sources = a_val
+                .get("audioSources")
+                .or_else(|| a_val.pointer("/stats/audioSources"))
+                .and_then(|v| v.as_i64());
+        }
+
+        let final_res = any_ok.then_some(out);
+        let mut fc = self.file_analysis_cache.lock().unwrap();
+        if fc.len() > 1000 {
+            fc.clear();
+        }
+        fc.insert(cache_key, final_res.clone());
+        final_res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1129,13 +1447,19 @@ impl VrcApiClient {
         );
     }
 
-    /// Fast lobby probe: fetches user info, ALL groups, and mutuals check in parallel without blocking on world lookups.
+    /// Stage-1 fast join probe (Celeste pattern): fetches user profile + cached groups concurrently (1-2 API calls),
+    /// deferring slow mutual-friend/mutual-group/world queries until dossier inspect or Stage-2 enrichment.
+    pub fn fetch_user_fast_join(&self, user_id: &str, force_refresh: bool) -> Option<PlayerDetailProfile> {
+        self.fetch_user_profile_internal(user_id, force_refresh, false, false)
+    }
+
+    /// Full probe used for flagged/watched/inspected players: adds mutuals in Stage-2 or dossier inspect.
     pub fn fetch_user_bot_probe(&self, user_id: &str) -> Option<PlayerDetailProfile> {
         self.fetch_user_profile_internal(user_id, false, false, true)
     }
 
-    /// Concurrently resolves missing `usr_` IDs and fetches complete lobby profiles across a worker pool,
-    /// streaming each finished profile immediately via `tx` so the live roster updates progressively.
+    /// Concurrently resolves missing `usr_` IDs and runs Stage-1 fast lobby lookups across up to 6 workers
+    /// backed by the Celeste-speed token bucket, streaming each profile via `tx`.
     pub fn fetch_lobby_profiles_batch(
         &self,
         targets: Vec<(String, Option<String>, String)>,
@@ -1150,7 +1474,7 @@ impl VrcApiClient {
         {
             return;
         }
-        let workers = concurrency.clamp(1, 4).min(targets.len());
+        let workers = concurrency.clamp(1, 6).min(targets.len());
         let queue = Mutex::new(VecDeque::from(targets));
         thread::scope(|s| {
             for _ in 0..workers {
@@ -1167,7 +1491,7 @@ impl VrcApiClient {
                         .or_else(|| self.resolve_user_id_by_name(&display_name));
                     let prof = resolved_uid
                         .as_deref()
-                        .and_then(|u| self.fetch_user_profile_internal(u, force_refresh, false, true));
+                        .and_then(|u| self.fetch_user_fast_join(u, force_refresh));
                     let _ = tx.send((player_key, resolved_uid, display_name, prof));
                 });
             }

@@ -212,6 +212,8 @@ pub struct AlertCategoryToggles {
     #[serde(default = "default_true")]
     pub bot_raid: bool,
     #[serde(default = "default_true")]
+    pub concerning_profile: bool,
+    #[serde(default = "default_true")]
     pub system: bool,
 }
 
@@ -236,6 +238,7 @@ impl Default for AlertCategoryToggles {
             multi_account: true,
             ai_avatar_risk: true,
             bot_raid: true,
+            concerning_profile: true,
             system: true,
         }
     }
@@ -262,6 +265,7 @@ impl AlertCategoryToggles {
             "multi_account" => self.multi_account,
             "ai_avatar_risk" => self.ai_avatar_risk,
             "bot_raid" => self.bot_raid,
+            "concerning_profile" => self.concerning_profile,
             "system" => self.system,
             _ => true,
         }
@@ -277,6 +281,7 @@ impl AlertCategoryToggles {
         self.multi_account = true;
         self.ai_avatar_risk = true;
         self.bot_raid = true;
+        self.concerning_profile = true;
         self.flagged_group = false;
         self.associate_link = false;
         self.stalker = false;
@@ -308,6 +313,7 @@ impl AlertCategoryToggles {
         self.multi_account = val;
         self.ai_avatar_risk = val;
         self.bot_raid = val;
+        self.concerning_profile = val;
         self.system = true;
     }
 }
@@ -1304,6 +1310,21 @@ pub struct FlagReason {
     pub source_basis: String, // "Watchlist" | "VRChat API" | "VRChat Log" | "Local History"
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AvatarBundleAnalysis {
+    pub file_id: String,
+    pub version: u32,
+    pub qualifier: Option<String>,
+    pub avatar_name: Option<String>,
+    pub file_name: Option<String>,
+    pub owner_id: Option<String>,
+    pub performance_rating: Option<String>,
+    pub file_size_bytes: Option<i64>,
+    pub polygons: Option<i64>,
+    pub particle_systems: Option<i64>,
+    pub audio_sources: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LivePlayer {
     pub key: String,
@@ -2001,13 +2022,49 @@ fn default_5_u32() -> u32 {
     5
 }
 fn default_api_rate_limit_ms() -> u64 {
-    420
+    100
 }
 fn default_api_max_req_per_min() -> u32 {
-    55
+    600
 }
 fn default_ui_scale() -> f32 {
-    0.90
+    1.0
+}
+fn default_flagged_pronoun_keywords() -> Vec<String> {
+    vec![
+        "nick/her".to_string(),
+        "nick/him".to_string(),
+        "call/me/daddy".to_string(),
+        "nigger".to_string(),
+        "faggot".to_string(),
+        "tranny".to_string(),
+        "retard".to_string(),
+        "kike".to_string(),
+        "chink".to_string(),
+        "spic".to_string(),
+        "crasher".to_string(),
+        "ripper".to_string(),
+    ]
+}
+fn default_flagged_status_keywords() -> Vec<String> {
+    vec![
+        "hexed.cc".to_string(),
+        "hexxed.cc".to_string(),
+        "crasher".to_string(),
+        "ripper".to_string(),
+        "nuker".to_string(),
+        "ddos".to_string(),
+        "doxx".to_string(),
+        "doxing".to_string(),
+        "kys".to_string(),
+        "kms".to_string(),
+        "kill yourself".to_string(),
+        "nigger".to_string(),
+        "faggot".to_string(),
+        "pedophile".to_string(),
+        "loli".to_string(),
+        "zoophile".to_string(),
+    ]
 }
 fn default_300() -> u64 {
     300
@@ -2133,6 +2190,12 @@ pub struct AppSettings {
     pub pinned_prints: Vec<String>,
     #[serde(default)]
     pub flagged_bio_keywords: Vec<String>,
+    #[serde(default = "default_flagged_pronoun_keywords")]
+    pub flagged_pronoun_keywords: Vec<String>,
+    #[serde(default = "default_flagged_status_keywords")]
+    pub flagged_status_keywords: Vec<String>,
+    #[serde(default = "default_true")]
+    pub scan_pronouns_and_status: bool,
     #[serde(default = "default_35")]
     pub ui_left_dim_percent: u8,
     #[serde(default)]
@@ -2178,6 +2241,8 @@ pub struct AppSettings {
     pub settings_safe_api_migrated: bool,
     #[serde(default)]
     pub settings_fast_api_v2: bool,
+    #[serde(default)]
+    pub settings_celeste_speed_v1: bool,
     // New Account Flagging + AI Intel (Gemini Free API / Custom Endpoint) + Circular Transparent HUDs
     #[serde(default = "default_30_i64")]
     pub new_account_flag_days: i64,
@@ -2342,7 +2407,12 @@ impl Default for AppSettings {
                 "nuker".to_string(),
                 "ddos".to_string(),
                 "doxx".to_string(),
+                "hexed.cc".to_string(),
+                "hexxed.cc".to_string(),
             ],
+            flagged_pronoun_keywords: default_flagged_pronoun_keywords(),
+            flagged_status_keywords: default_flagged_status_keywords(),
+            scan_pronouns_and_status: true,
             ui_left_dim_percent: 35,
             quick_presets: vec![
                 QuickChatPreset {
@@ -2435,11 +2505,12 @@ impl Default for AppSettings {
             ui_compact_cards: false,
             show_friends_sidebar: false,
             api_offline_mode: false,
-            api_rate_limit_ms: 420,
-            api_max_req_per_min: 55,
-            ui_scale: 0.90,
+            api_rate_limit_ms: 100,
+            api_max_req_per_min: 600,
+            ui_scale: 1.0,
             settings_safe_api_migrated: true,
             settings_fast_api_v2: true,
+            settings_celeste_speed_v1: true,
             new_account_flag_days: 30,
             alert_on_new_account_join: true,
             ai_provider: "gemini".to_string(),

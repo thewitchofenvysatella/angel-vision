@@ -59,7 +59,7 @@ impl NavPage {
         match self {
             Self::LiveRoster => "Live Roster",
             Self::Avatars => "Avatars & Flags",
-            Self::Watchlist => "Watchlist & Evaders",
+            Self::Watchlist => "Watchlist",
             Self::Alerts => "Alerts & Feed",
             Self::VoiceChatbox => "Chat OCR, Audio & Chatpad",
             Self::ModerationChat => "Moderation & Rules",
@@ -94,6 +94,7 @@ pub struct SentinelApp {
     friends_sidebar: FriendsSidebarState,
     applied_always_on_top: bool,
     theme_initialized: bool,
+    startup_rect_checked: bool,
     cached_snap: Option<(std::time::Instant, std::sync::Arc<Snapshot>)>,
     last_perf_refresh: std::time::Instant,
 }
@@ -126,6 +127,7 @@ impl SentinelApp {
             friends_sidebar: FriendsSidebarState::default(),
             applied_always_on_top: false,
             theme_initialized: true,
+            startup_rect_checked: false,
             cached_snap: None,
             last_perf_refresh: std::time::Instant::now(),
         }
@@ -262,11 +264,16 @@ impl SentinelApp {
                         (worn_cnt > 0).then(|| (worn_cnt.to_string(), ACCENT_CYAN))
                     };
                     self.nav_button(ui, NavPage::Avatars, "Avatars & Flags", avi_badge);
+                    let wl_pg_cnt = snap
+                        .watchlist
+                        .iter()
+                        .filter(|w| w.entity_type == "user" || w.entity_type == "group")
+                        .count();
                     self.nav_button(
                         ui,
                         NavPage::Watchlist,
-                        "Watchlist & Evaders",
-                        Some((snap.watchlist.len().to_string(), ACCENT_BLUE)),
+                        "Watchlist",
+                        Some((wl_pg_cnt.to_string(), ACCENT_BLUE)),
                     );
                     self.nav_button(
                         ui,
@@ -932,6 +939,23 @@ impl eframe::App for SentinelApp {
                     )
                 })
         });
+        if !self.startup_rect_checked {
+            self.startup_rect_checked = true;
+            let (cur_rect, outer_rect) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+            let too_small = cur_rect
+                .map(|r| r.width() < 860.0 || r.height() < 520.0)
+                .unwrap_or(false);
+            let offscreen = outer_rect
+                .map(|r| r.max.x < 80.0 || r.max.y < 80.0 || r.min.x < -120.0 || r.min.y < -80.0)
+                .unwrap_or(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(920.0, 580.0)));
+            if too_small {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1240.0, 780.0)));
+            }
+            if offscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(120.0, 80.0)));
+            }
+        }
         let cache_ttl = if self.overlay_state.show_perf_hud || self.overlay_state.show_single_instance_hud {
             std::time::Duration::from_millis(320)
         } else {
@@ -940,7 +964,7 @@ impl eframe::App for SentinelApp {
         let snap_arc = match &self.cached_snap {
             Some((ts, s)) if ts.elapsed() < cache_ttl => std::sync::Arc::clone(s),
             _ => {
-                let s = std::sync::Arc::new(self.engine.get_snapshot());
+                let s = self.engine.get_snapshot_arc();
                 self.cached_snap = Some((std::time::Instant::now(), std::sync::Arc::clone(&s)));
                 self.last_perf_refresh = std::time::Instant::now();
                 s

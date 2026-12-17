@@ -1735,7 +1735,7 @@ pub fn render_settings_view(
                     ui.label("Min gap between VRChat API calls:");
                     let mut gap = s.api_rate_limit_ms as i32;
                     if ui
-                        .add(egui::Slider::new(&mut gap, 250..=3000).suffix("ms"))
+                        .add(egui::Slider::new(&mut gap, 100..=3000).suffix("ms"))
                         .changed()
                     {
                         s.api_rate_limit_ms = gap as u64;
@@ -1743,13 +1743,13 @@ pub fn render_settings_view(
                     }
                     ui.label("Max req/min:");
                     let mut rpm = s.api_max_req_per_min as i32;
-                    if ui.add(egui::Slider::new(&mut rpm, 15..=90)).changed() {
+                    if ui.add(egui::Slider::new(&mut rpm, 10..=600)).changed() {
                         s.api_max_req_per_min = rpm as u32;
                         changed = true;
                     }
                 });
                 ui.label(
-                    RichText::new("Concurrent 3-worker lobby scanning fetches profiles, groups & mutuals across ALL lobby players seamlessly without 20s self-lockouts.")
+                    RichText::new("Celeste-speed continuous token bucket (10 req/s, 20 burst) + 5-worker Stage-1 lobby join lookups (cached groups, deferred mutuals).")
                         .size(10.0)
                         .color(TEXT_DIM),
                 );
@@ -1968,6 +1968,53 @@ pub fn render_settings_view(
                     .checkbox(&mut s.alert_on_new_account_join, "Alert when new account joins")
                     .changed();
             });
+            ui.add_space(3.0);
+            changed |= ui
+                .checkbox(
+                    &mut s.scan_pronouns_and_status,
+                    "Scan VRChat Pronouns & Status Descriptions for concerning content (self-harm, slurs, crasher/client links, NSFW)",
+                )
+                .changed();
+            if s.scan_pronouns_and_status {
+                ui.horizontal(|ui| {
+                    ui.label("Flagged Pronoun Keywords:");
+                    let mut p_csv = s.flagged_pronoun_keywords.join(", ");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut p_csv)
+                                .desired_width(360.0)
+                                .hint_text("nick/her, call/me/daddy, crasher, ..."),
+                        )
+                        .changed()
+                    {
+                        s.flagged_pronoun_keywords = p_csv
+                            .split(',')
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                            .collect();
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Flagged Status / Bio Keywords:");
+                    let mut st_csv = s.flagged_status_keywords.join(", ");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut st_csv)
+                                .desired_width(360.0)
+                                .hint_text("hexed.cc, crasher, ripper, nuker, ..."),
+                        )
+                        .changed()
+                    {
+                        s.flagged_status_keywords = st_csv
+                            .split(',')
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                            .collect();
+                        changed = true;
+                    }
+                });
+            }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label("AI Provider:");
@@ -2227,6 +2274,7 @@ pub fn render_settings_view(
             ui.horizontal_wrapped(|ui| {
                 changed |= ui.checkbox(&mut s.alert_categories.watchlist, "Watchlist Join").changed();
                 changed |= ui.checkbox(&mut s.alert_categories.watchlist_online, "Watchlist Online").changed();
+                changed |= ui.checkbox(&mut s.alert_categories.concerning_profile, "Concerning Pronouns & Status").changed();
                 changed |= ui.checkbox(&mut s.alert_categories.tag_join, "Tagged Category Join").changed();
                 changed |= ui.checkbox(&mut s.alert_categories.keyword_alert, "Keyword Filter (OCR & Audio)").changed();
                 changed |= ui.checkbox(&mut s.alert_categories.bot_raid, "Bot / Raid Wave Detection").changed();
